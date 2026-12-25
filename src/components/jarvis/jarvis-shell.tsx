@@ -5,6 +5,7 @@ import {
   ArrowUp,
   Blocks,
   ExternalLink,
+  LayoutGrid,
   MessageSquareText,
   Mic,
   MicOff,
@@ -33,6 +34,9 @@ import {
   warmUpVoices,
   type SpeechRecognitionLike,
 } from "@/lib/jarvis/speech";
+import { CommandCenter } from "@/components/jarvis/command-center";
+import { useJarvisSocket } from "@/hooks/use-jarvis-socket";
+import { jarvisApi } from "@/lib/jarvis/backend-client";
 import type { JarvisMessage, SearchResult } from "@/lib/jarvis/types";
 
 const QUICK_PROMPTS = [
@@ -66,7 +70,18 @@ export function JarvisShell() {
     null
   );
   const [showStateBar, setShowStateBar] = useState(false);
+  const [commandOpen, setCommandOpen] = useState(false);
   const [providerBadge, setProviderBadge] = useState<string>("ready");
+
+  const {
+    connected: backendConnected,
+    backendState,
+    focusMode,
+    events: backendEvents,
+    sendMute,
+    sendWake,
+    clearEvents: clearBackendEvents,
+  } = useJarvisSocket();
 
   // Audio level stored in a ref to avoid 60fps React re-renders while listening/speaking
   const audioLevelRef = useRef(0);
@@ -453,13 +468,37 @@ export function JarvisShell() {
         (target.tagName === "INPUT" ||
           target.tagName === "TEXTAREA" ||
           target.isContentEditable);
+      // Sync hard mute / wake hotkeys with the Python backend
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCommandOpen((v) => !v);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "m") {
+        e.preventDefault();
+        if (backendState === "MUTED") {
+          sendWake();
+          void jarvisApi.wake("hotkey");
+        } else {
+          sendMute();
+          void jarvisApi.mute("hotkey");
+          stopListening();
+          stopSpeakRef.current?.();
+          stopSpeaking();
+          setIsSpeaking(false);
+          setState("asleep");
+        }
+        return;
+      }
+
       if (typing) return;
 
       if (e.code === "Space" && !e.repeat) {
         e.preventDefault();
         void toggleListening();
       } else if (e.key === "Escape") {
-        if (drawerOpen) setDrawerOpen(null);
+        if (commandOpen) setCommandOpen(false);
+        else if (drawerOpen) setDrawerOpen(null);
         else if (isListening) stopListening();
         else if (isSpeaking) {
           stopSpeakRef.current?.();
@@ -472,7 +511,17 @@ export function JarvisShell() {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [toggleListening, drawerOpen, isListening, isSpeaking, stopListening]);
+  }, [
+    toggleListening,
+    commandOpen,
+    drawerOpen,
+    isListening,
+    isSpeaking,
+    stopListening,
+    backendState,
+    sendMute,
+    sendWake,
+  ]);
 
   const activeStateInfo =
     PARTICLE_AGENT_STATES.find((s) => s.id === state) ??
@@ -559,6 +608,25 @@ export function JarvisShell() {
             ) : (
               <VolumeX className="h-3.5 w-3.5" />
             )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setCommandOpen(true)}
+            title="Open Command Center (Ctrl+K)"
+            className={`flex h-9 items-center gap-2 rounded-full border px-3.5 text-[11px] tracking-wide shadow-[inset_0_1px_0_rgba(255,255,255,0.07)] backdrop-blur-xl transition-all ${
+              commandOpen
+                ? "border-white/25 bg-white/14 text-white"
+                : "border-white/[0.09] bg-zinc-950/40 text-zinc-300 hover:border-white/20 hover:bg-white/10 hover:text-white"
+            }`}
+          >
+            <LayoutGrid className="h-3.5 w-3.5 opacity-85" />
+            <span className="hidden sm:inline">Command</span>
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${
+                backendConnected ? "bg-emerald-400" : "bg-zinc-600"
+              }`}
+            />
           </button>
 
           <button
@@ -930,6 +998,24 @@ export function JarvisShell() {
           </div>
         </aside>
       )}
+      {/* Full Command Center overlay connecting all backend subsystems */}
+      <CommandCenter
+        open={commandOpen}
+        onClose={() => setCommandOpen(false)}
+        connected={backendConnected}
+        backendState={backendState}
+        focusMode={focusMode}
+        events={backendEvents}
+        onClearEvents={clearBackendEvents}
+        onMute={() => {
+          sendMute();
+          void jarvisApi.mute("command_center");
+        }}
+        onWake={() => {
+          sendWake();
+          void jarvisApi.wake("command_center");
+        }}
+      />
     </main>
   );
 }
