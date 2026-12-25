@@ -400,6 +400,138 @@ export function speakText({
   };
 }
 
+export interface PlayPcmOptions {
+  audioB64: string;
+  sampleRate?: number;
+  onStart?: () => void;
+  onLevel?: (level: number) => void;
+  onEnd?: () => void;
+}
+
+/**
+ * Plays 24kHz 16-bit little-endian signed PCM audio (e.g., from models/gemini-4-live)
+ * via Web Audio API and drives a real-time audioLevel envelope.
+ */
+export function playPcm24kBase64({
+  audioB64,
+  sampleRate = 24000,
+  onStart,
+  onLevel,
+  onEnd,
+}: PlayPcmOptions): () => void {
+  if (typeof window === "undefined" || !audioB64) {
+    onEnd?.();
+    return () => {};
+  }
+
+  const token = ++activeSpeakToken;
+  clearPendingSpeakTimer();
+  if ("speechSynthesis" in window) {
+    const synth = window.speechSynthesis;
+    if (synth.speaking || synth.pending) synth.cancel();
+  }
+
+  let audioCtx: AudioContext | null = null;
+  let source: AudioBufferSourceNode | null = null;
+  let rafId = 0;
+  let finished = false;
+
+  const cleanup = () => {
+    if (finished) return;
+    finished = true;
+    cancelAnimationFrame(rafId);
+    rafId = 0;
+    if (source) {
+      try {
+        source.onended = null;
+        source.stop();
+      } catch {
+        // Ignore if already stopped
+      }
+      source.disconnect();
+      source = null;
+    }
+    if (audioCtx) {
+      const ctx = audioCtx;
+      audioCtx = null;
+      ctx.close().catch(() => {});
+    }
+    onLevel?.(0);
+    onEnd?.();
+  };
+
+  try {
+    const binary = atob(audioB64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+
+    const sampleCount = Math.floor(bytes.length / 2);
+    if (sampleCount === 0) {
+      cleanup();
+      return () => {};
+    }
+
+    const float32 = new Float32Array(sampleCount);
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    for (let i = 0; i < sampleCount; i++) {
+      float32[i] = view.getInt16(i * 2, true) / 32768;
+    }
+
+    const AudioContextCtor =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext })
+        .webkitAudioContext;
+    audioCtx = new AudioContextCtor();
+    if (audioCtx.state === "suspended") {
+      audioCtx.resume().catch(() => {});
+    }
+
+    const buffer = audioCtx.createBuffer(1, sampleCount, sampleRate);
+    buffer.getChannelData(0).set(float32);
+
+    source = audioCtx.createBufferSource();
+    source.buffer = buffer;
+
+    const analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 256;
+    analyser.smoothingTimeConstant = 0.72;
+    source.connect(analyser);
+    analyser.connect(audioCtx.destination);
+
+    const freqData = new Uint8Array(analyser.frequencyBinCount);
+    const tick = () => {
+      if (finished || token !== activeSpeakToken) {
+        cleanup();
+        return;
+      }
+      analyser.getByteFrequencyData(freqData);
+      let sum = 0;
+      for (let i = 0; i < freqData.length; i++) {
+        sum += freqData[i];
+      }
+      const avg = sum / freqData.length / 255;
+      onLevel?.(Math.min(1, Math.pow(avg * 2.6, 0.85)));
+      rafId = requestAnimationFrame(tick);
+    };
+
+    source.onended = cleanup;
+    onStart?.();
+    source.start(0);
+    tick();
+  } catch {
+    cleanup();
+  }
+
+  return () => {
+    if (token === activeSpeakToken) {
+      activeSpeakToken++;
+    }
+    cleanup();
+  };
+}
+
 export function stopSpeaking() {
   activeSpeakToken++;
   clearPendingSpeakTimer();

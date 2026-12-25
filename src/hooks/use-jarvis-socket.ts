@@ -13,10 +13,17 @@ export interface JarvisHudEvent {
   payload: Record<string, unknown>;
 }
 
+export interface GazeTargetState {
+  x: number;
+  y: number;
+  detected: boolean;
+}
+
 export interface UseJarvisSocketResult {
   connected: boolean;
   backendState: BackendJarvisState;
   focusMode: boolean;
+  gazeTarget: GazeTargetState | null;
   events: JarvisHudEvent[];
   sendMute: () => void;
   sendWake: () => void;
@@ -35,6 +42,7 @@ export function useJarvisSocket(): UseJarvisSocketResult {
   const [connected, setConnected] = useState(false);
   const [backendState, setBackendState] = useState<BackendJarvisState>("IDLE");
   const [focusMode, setFocusMode] = useState(false);
+  const [gazeTarget, setGazeTarget] = useState<GazeTargetState | null>(null);
   const [events, setEvents] = useState<JarvisHudEvent[]>([]);
   const wsRef = useRef<WebSocket | null>(null);
   const retryRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -85,6 +93,22 @@ export function useJarvisSocket(): UseJarvisSocketResult {
 
           if (typeof data.focus_mode === "boolean") {
             setFocusMode(data.focus_mode);
+          }
+
+          if (type === "HARD_MUTE" || data.state === "MUTED") {
+            setGazeTarget(null);
+          } else if (type === "SYSTEM_STATUS") {
+            const nested = data.payload as Record<string, unknown> | undefined;
+            const rawGaze = (data.gaze_target ?? nested?.gaze_target) as
+              | Record<string, unknown>
+              | undefined;
+            if (rawGaze && typeof rawGaze === "object") {
+              setGazeTarget({
+                x: typeof rawGaze.x === "number" ? rawGaze.x : 0,
+                y: typeof rawGaze.y === "number" ? rawGaze.y : 0,
+                detected: Boolean(rawGaze.detected),
+              });
+            }
           }
 
           if (type !== "pong") {
@@ -143,6 +167,7 @@ export function useJarvisSocket(): UseJarvisSocketResult {
     connected,
     backendState,
     focusMode,
+    gazeTarget,
     events,
     sendMute: useCallback(() => send({ type: "mute" }), [send]),
     sendWake: useCallback(() => send({ type: "wake" }), [send]),

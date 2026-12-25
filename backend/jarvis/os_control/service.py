@@ -11,6 +11,7 @@ from ..llm_swarm import OpenRouterSwarm
 from ..state_machine import StateMachine
 from .app_launcher import AppLauncher
 from .intent_router import OSActionResult, OSIntent, OSIntentRouter
+from .screen_operator import ScreenOperator
 from .system_controls import SystemControls
 from .window_manager import WindowManager
 
@@ -29,6 +30,7 @@ class OSControlService:
         window_manager: WindowManager | None = None,
         system_controls: SystemControls | None = None,
         router: OSIntentRouter | None = None,
+        screen_operator: ScreenOperator | None = None,
     ) -> None:
         self.state_machine = state_machine
         self.event_bus = event_bus
@@ -37,6 +39,11 @@ class OSControlService:
         self.window_manager = window_manager or WindowManager()
         self.system_controls = system_controls or SystemControls()
         self.router = router or OSIntentRouter(swarm=swarm)
+        self.screen_operator = screen_operator or ScreenOperator(
+            swarm=swarm,
+            window_manager=self.window_manager,
+            system_controls=self.system_controls,
+        )
 
     async def _emit_status(self, result: OSActionResult) -> None:
         if self.event_bus is None:
@@ -99,6 +106,24 @@ class OSControlService:
 
     async def execute_intent(self, intent: OSIntent) -> OSActionResult:
         """Execute a structured OSIntent off the event loop and emit SYSTEM_STATUS."""
+        if intent.action == "operate_screen":
+            launch_res: dict[str, Any] | None = None
+            if intent.target:
+                launch_res = await asyncio.to_thread(self.app_launcher.launch_app, intent.target)
+                await asyncio.sleep(0.5)
+            instruction = str(intent.value or intent.target or "").strip()
+            op_res = await self.operate_screen(instruction)
+            if launch_res is not None:
+                op_res = {**op_res, "launched": launch_res}
+            result = OSActionResult(
+                success=bool(op_res.get("ok", False)),
+                action="operate_screen",
+                message=str(op_res.get("summary") or f"Executed '{instruction}'."),
+                data=op_res,
+                intent=intent,
+            )
+            return result
+
         dispatch = self._build_dispatch_table(intent)
         handler = dispatch.get(intent.action)
         if handler is None:
@@ -142,6 +167,44 @@ class OSControlService:
     async def list_windows(self) -> list[dict[str, Any]]:
         """Return visible top-level windows."""
         return await asyncio.to_thread(self.window_manager.list_windows)
+
+    async def operate_screen(self, instruction: str, max_steps: int = 3) -> dict[str, Any]:
+        """Run the vision-guided ScreenOperator for a natural language GUI instruction."""
+        res = await self.screen_operator.operate(instruction, max_steps=max_steps)
+        if self.event_bus is not None:
+            await self.event_bus.publish(
+                JarvisEvent(
+                    type=EventType.SYSTEM_STATUS,
+                    source="os_control",
+                    payload={
+                        "action": "operate_screen",
+                        "success": bool(res.get("ok", False)),
+                        "message": str(res.get("summary") or ""),
+                        "data": res,
+                    },
+                )
+            )
+        return res
+
+    async def window_action(
+        self, action: str, target: str = "", hwnd: int | None = None
+    ) -> dict[str, Any]:
+        """Execute a window management action (focus, minimize, maximize, close, snap, desktop)."""
+        res = await asyncio.to_thread(self.window_manager.window_action, action, target, hwnd)
+        if self.event_bus is not None:
+            await self.event_bus.publish(
+                JarvisEvent(
+                    type=EventType.SYSTEM_STATUS,
+                    source="os_control",
+                    payload={
+                        "action": f"window_{action}",
+                        "success": bool(res.get("success", False)),
+                        "message": str(res.get("message") or ""),
+                        "data": res,
+                    },
+                )
+            )
+        return res
 
     async def system_status(self) -> dict[str, Any]:
         """Collect battery, audio volume, brightness, and window count."""

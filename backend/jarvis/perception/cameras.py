@@ -48,6 +48,11 @@ class CameraWatchdog:
         self._last_anomaly_ts: dict[str, float] = {}
         self._yolo_model: Any = None
         self._yolo_attempted = False
+        self._face_cascade: Any = None
+        self._face_cascade_attempted = False
+        self._last_gaze_ts: float = 0.0
+        self._pending_gaze: dict[str, Any] | None = None
+        self._stream_clients: int = 0
         self._cap_lock = threading.Lock()
         self._running = False
         self._task: asyncio.Task[None] | None = None
@@ -180,12 +185,73 @@ class CameraWatchdog:
             self._yolo_model = None
         return self._yolo_model
 
+    def _get_face_cascade(self, cv2_mod: Any) -> Any:
+        if self._face_cascade_attempted:
+            return self._face_cascade
+        self._face_cascade_attempted = True
+        try:
+            cascades_dir = getattr(getattr(cv2_mod, "data", None), "haarcascades", "")
+            if not cascades_dir:
+                return None
+            cascade = cv2_mod.CascadeClassifier(
+                cascades_dir + "haarcascade_frontalface_default.xml"
+            )
+            if cascade is not None and not cascade.empty():
+                self._face_cascade = cascade
+        except Exception as exc:
+            logger.debug("Haar cascade face detector unavailable: %s", exc)
+            self._face_cascade = None
+        return self._face_cascade
+
+    def _detect_face_gaze_sync(
+        self, cv2_mod: Any, gray_raw: Any, frame_shape: tuple[int, ...]
+    ) -> dict[str, Any] | None:
+        """Detect largest frontal face and return mirrored normalized gaze_target (-1..1)."""
+        cascade = self._get_face_cascade(cv2_mod)
+        if cascade is None or len(frame_shape) < 2:
+            return None
+        try:
+            faces = cascade.detectMultiScale(
+                gray_raw, scaleFactor=1.2, minNeighbors=5, minSize=(40, 40)
+            )
+        except Exception:
+            return None
+        if faces is None or len(faces) == 0:
+            return None
+
+        fx, fy, fw, fh = max(faces, key=lambda b: int(b[2]) * int(b[3]))
+        img_h, img_w = int(frame_shape[0]), int(frame_shape[1])
+        cx = float(fx) + float(fw) / 2.0
+        cy = float(fy) + float(fh) / 2.0
+        gx = max(-1.0, min(1.0, 1.0 - 2.0 * (cx / max(img_w, 1))))
+        gy = max(-1.0, min(1.0, 1.0 - 2.0 * (cy / max(img_h, 1))))
+        return {"x": round(gx, 3), "y": round(gy, 3), "detected": True}
+
+    async def _maybe_emit_gaze(self, gaze: dict[str, Any] | None) -> None:
+        if gaze is None or self.state_machine.is_muted:
+            return
+        now = time.monotonic()
+        if now - self._last_gaze_ts < 0.1:
+            return
+        self._last_gaze_ts = now
+        await self.event_bus.publish(
+            JarvisEvent(
+                type=EventType.SYSTEM_STATUS,
+                source="cameras",
+                payload={"gaze_target": gaze},
+            )
+        )
+
     def _detect_motion_and_objects_sync(
         self, cv2_mod: Any, key: str, frame: Any
     ) -> tuple[float, list[dict[str, Any]], bytes]:
-        """Compute motion score, optional YOLO detections, and JPEG bytes for a frame."""
-        gray = cv2_mod.cvtColor(frame, cv2_mod.COLOR_BGR2GRAY)
-        gray = cv2_mod.GaussianBlur(gray, (15, 15), 0)
+        """Compute motion score, face gaze target, optional YOLO detections, and JPEG bytes."""
+        gray_raw = cv2_mod.cvtColor(frame, cv2_mod.COLOR_BGR2GRAY)
+        gaze = self._detect_face_gaze_sync(cv2_mod, gray_raw, frame.shape)
+        if gaze is not None:
+            self._pending_gaze = gaze
+
+        gray = cv2_mod.GaussianBlur(gray_raw, (15, 15), 0)
 
         motion_score = 0.0
         with self._cap_lock:
@@ -301,22 +367,27 @@ class CameraWatchdog:
                     await asyncio.to_thread(self.release_all)
                     break
 
-                if self.state_machine.state in (
+                is_active_or_watchdog = self.state_machine.state in (
                     JarvisState.WATCHDOG,
                     JarvisState.ACTIVE,
-                ):
+                )
+                if is_active_or_watchdog or self._stream_clients > 0:
+                    self._pending_gaze = None
                     frames = await asyncio.to_thread(self._read_frames_sync, cv2)
                     for key, frame in frames.items():
                         motion_score, detections, jpeg_bytes = await asyncio.to_thread(
                             self._detect_motion_and_objects_sync, cv2, key, frame
                         )
-                        if detections or motion_score >= self.motion_threshold:
+                        if is_active_or_watchdog and (
+                            detections or motion_score >= self.motion_threshold
+                        ):
                             await self.analyze_frame(
                                 camera_id=key,
                                 frame_bytes=jpeg_bytes,
                                 detections=detections,
                                 motion_score=motion_score,
                             )
+                    await self._maybe_emit_gaze(self._pending_gaze)
                 else:
                     await asyncio.to_thread(self._release_captures_only)
 
@@ -381,11 +452,28 @@ class CameraWatchdog:
     async def mjpeg_stream(self) -> AsyncIterator[bytes]:
         """Yield multipart MJPEG frames of the 2x2 camera grid."""
         interval = 1.0 / self.fps
-        while not self.state_machine.is_muted:
-            jpeg = await asyncio.to_thread(self.get_stitched_grid_jpeg)
-            if jpeg is not None:
-                yield (
-                    b"--frame\r\n"
-                    b"Content-Type: image/jpeg\r\n\r\n" + jpeg + b"\r\n"
-                )
-            await asyncio.sleep(interval)
+        self._stream_clients += 1
+        try:
+            while not self.state_machine.is_muted:
+                jpeg = await asyncio.to_thread(self.get_stitched_grid_jpeg)
+                if jpeg is None and not self.state_machine.is_muted:
+                    try:
+                        import cv2  # type: ignore[import-not-found]
+                    except ImportError:
+                        cv2 = None
+                    if cv2 is not None:
+                        frames = await asyncio.to_thread(self._read_frames_sync, cv2)
+                        for key, frame in frames.items():
+                            await asyncio.to_thread(
+                                self._detect_motion_and_objects_sync, cv2, key, frame
+                            )
+                        await self._maybe_emit_gaze(self._pending_gaze)
+                        jpeg = await asyncio.to_thread(self.get_stitched_grid_jpeg)
+                if jpeg is not None and not self.state_machine.is_muted:
+                    yield (
+                        b"--frame\r\n"
+                        b"Content-Type: image/jpeg\r\n\r\n" + jpeg + b"\r\n"
+                    )
+                await asyncio.sleep(interval)
+        finally:
+            self._stream_clients = max(0, self._stream_clients - 1)

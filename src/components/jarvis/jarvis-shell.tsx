@@ -28,6 +28,7 @@ import {
 import {
   createSpeechRecognition,
   isSpeechRecognitionSupported,
+  playPcm24kBase64,
   speakText,
   startMicLevelMonitor,
   stopSpeaking,
@@ -36,7 +37,7 @@ import {
 } from "@/lib/jarvis/speech";
 import { CommandCenter } from "@/components/jarvis/command-center";
 import { useJarvisSocket } from "@/hooks/use-jarvis-socket";
-import { jarvisApi } from "@/lib/jarvis/backend-client";
+import { JARVIS_BACKEND_URL, jarvisApi } from "@/lib/jarvis/backend-client";
 import type { JarvisMessage, SearchResult } from "@/lib/jarvis/types";
 
 const QUICK_PROMPTS = [
@@ -77,6 +78,7 @@ export function JarvisShell() {
     connected: backendConnected,
     backendState,
     focusMode,
+    gazeTarget,
     events: backendEvents,
     sendMute,
     sendWake,
@@ -160,6 +162,7 @@ export function JarvisShell() {
         sources?: SearchResult[];
         skillId?: string;
         endState?: ParticleAgentState;
+        audioB64?: string;
       }
     ) => {
       const assistantMsg: JarvisMessage = {
@@ -182,8 +185,7 @@ export function JarvisShell() {
       setIsSpeaking(true);
       setState("speaking");
 
-      stopSpeakRef.current = speakText({
-        text,
+      const speechCallbacks = {
         onStart: () => {
           setIsSpeaking(true);
           setState("speaking");
@@ -196,7 +198,11 @@ export function JarvisShell() {
             current === "speaking" ? opts?.endState ?? "idle" : current
           );
         },
-      });
+      };
+
+      stopSpeakRef.current = opts?.audioB64
+        ? playPcm24kBase64({ audioB64: opts.audioB64, ...speechCallbacks })
+        : speakText({ text, ...speechCallbacks });
     },
     [voiceEnabled, updateAudioLevel]
   );
@@ -282,8 +288,49 @@ export function JarvisShell() {
           }
         }
 
-        // 2. Ask /api/chat (LLM if configured, otherwise smart local synthesizer + web search)
+        // 2. On short conversational turns with voice enabled, try Gemini Live PCM audio first
         setState(collectedSources.length ? "analyse" : "thinking");
+
+        if (
+          voiceEnabled &&
+          backendConnected &&
+          collectedSources.length === 0 &&
+          text.length <= 240
+        ) {
+          try {
+            const liveRes = await fetch(`${JARVIS_BACKEND_URL}/api/voice/live`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              signal: controller.signal,
+              body: JSON.stringify({ text }),
+            });
+            if (controller.signal.aborted) return;
+            if (liveRes.ok) {
+              const liveData = (await liveRes.json()) as {
+                audio_b64?: string;
+                reply?: string;
+                text?: string;
+                model?: string;
+              };
+              if (liveData.audio_b64) {
+                setProviderBadge(liveData.model || "gemini-4-live");
+                deliverReply(
+                  liveData.reply || liveData.text || "Done.",
+                  {
+                    audioB64: liveData.audio_b64,
+                    endState: "idle",
+                  }
+                );
+                return;
+              }
+            }
+          } catch (err) {
+            if (err instanceof DOMException && err.name === "AbortError") return;
+            // Fall back to /api/chat + speakText below
+          }
+        }
+
+        // 3. Ask /api/chat (Backend/Gemini/OpenAI/local synthesizer) + speakText fallback
 
         const history = messagesRef.current.slice(-6).map((m) => ({
           role: m.role === "assistant" ? ("assistant" as const) : ("user" as const),
@@ -338,7 +385,15 @@ export function JarvisShell() {
         }
       }
     },
-    [isListening, clearMessages, searchWeb, deliverReply, updateAudioLevel]
+    [
+      isListening,
+      voiceEnabled,
+      backendConnected,
+      clearMessages,
+      searchWeb,
+      deliverReply,
+      updateAudioLevel,
+    ]
   );
 
   const stopListening = useCallback(() => {
@@ -546,6 +601,7 @@ export function JarvisShell() {
       <ParticleAgent
         state={state}
         levelRef={state === "voice" && isListening ? audioLevelRef : undefined}
+        gazeTarget={gazeTarget}
         className="fixed inset-0 z-0 h-[100dvh] w-screen"
       />
 

@@ -162,39 +162,49 @@ class WindowManager:
             return candidates[close[0]]
         return None
 
-    def _resolve_target_hwnd(self, query: str | None) -> tuple[int | None, dict[str, Any] | None]:
+    def _resolve_target_hwnd(
+        self, query: str | None, hwnd: int | None = None
+    ) -> tuple[int | None, dict[str, Any] | None]:
         user32 = _get_user32()
         if user32 is None:
             return None, None
+        if hwnd is not None and int(hwnd) > 0:
+            return int(hwnd), None
         if query is None or not query.strip():
-            hwnd = int(user32.GetForegroundWindow())
-            return (hwnd if hwnd else None), None
+            fg = int(user32.GetForegroundWindow())
+            return (fg if fg else None), None
         win = self.find_window(query)
         if win is None:
             return None, None
         return int(win["hwnd"]), win
 
-    def focus_window(self, query: str) -> dict[str, Any]:
-        """Bring a matching window to the foreground, restoring it if minimized."""
+    def focus_window(self, query: str | None = None, hwnd: int | None = None) -> dict[str, Any]:
+        """Bring a matching window (or hwnd) to the foreground, restoring it if minimized."""
         user32 = _get_user32()
         kernel32 = _get_kernel32()
         if user32 is None:
             return {"success": False, "message": "Window management requires Windows."}
 
-        win = self.find_window(query)
-        if win is None:
-            return {"success": False, "message": f"No window matching '{query}' found."}
-
-        hwnd = int(win["hwnd"])
-        if win.get("is_minimized") or user32.IsIconic(hwnd):
-            user32.ShowWindow(hwnd, SW_RESTORE)
+        win: dict[str, Any] | None = None
+        if hwnd is not None and int(hwnd) > 0:
+            target_hwnd = int(hwnd)
         else:
-            user32.ShowWindow(hwnd, SW_SHOW)
+            if not query or not query.strip():
+                return {"success": False, "message": "No window target specified."}
+            win = self.find_window(query)
+            if win is None:
+                return {"success": False, "message": f"No window matching '{query}' found."}
+            target_hwnd = int(win["hwnd"])
+
+        if (win and win.get("is_minimized")) or user32.IsIconic(target_hwnd):
+            user32.ShowWindow(target_hwnd, SW_RESTORE)
+        else:
+            user32.ShowWindow(target_hwnd, SW_SHOW)
 
         # Windows foreground lock bypass: brief ALT press + AttachThreadInput
         fg_hwnd = user32.GetForegroundWindow()
         fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
-        target_tid = user32.GetWindowThreadProcessId(hwnd, None)
+        target_tid = user32.GetWindowThreadProcessId(target_hwnd, None)
         current_tid = kernel32.GetCurrentThreadId() if kernel32 is not None else 0
 
         _send_key_combo(VK_MENU)
@@ -205,55 +215,103 @@ class WindowManager:
                 attached_fg = bool(user32.AttachThreadInput(current_tid, fg_tid, True))
             if target_tid and current_tid and target_tid != current_tid:
                 attached_target = bool(user32.AttachThreadInput(current_tid, target_tid, True))
-            user32.BringWindowToTop(hwnd)
-            user32.SetForegroundWindow(hwnd)
+            user32.BringWindowToTop(target_hwnd)
+            user32.SetForegroundWindow(target_hwnd)
         finally:
             if attached_target:
                 user32.AttachThreadInput(current_tid, target_tid, False)
             if attached_fg:
                 user32.AttachThreadInput(current_tid, fg_tid, False)
 
+        label = f"'{win['title']}'" if win else f"hwnd {target_hwnd}"
         return {
             "success": True,
-            "message": f"Focused '{win['title']}'.",
+            "message": f"Focused {label}.",
+            "hwnd": target_hwnd,
             "window": win,
         }
 
-    def minimize_window(self, query: str | None = None) -> dict[str, Any]:
+    def minimize_window(self, query: str | None = None, hwnd: int | None = None) -> dict[str, Any]:
         """Minimize a matching window or the current foreground window."""
         user32 = _get_user32()
         if user32 is None:
             return {"success": False, "message": "Window management requires Windows."}
-        hwnd, win = self._resolve_target_hwnd(query)
-        if not hwnd:
+        target_hwnd, win = self._resolve_target_hwnd(query, hwnd=hwnd)
+        if not target_hwnd:
             return {"success": False, "message": f"No window matching '{query}' found."}
-        user32.ShowWindow(hwnd, SW_MINIMIZE)
+        user32.ShowWindow(target_hwnd, SW_MINIMIZE)
         label = win["title"] if win else "active window"
-        return {"success": True, "message": f"Minimized {label}.", "hwnd": hwnd}
+        return {"success": True, "message": f"Minimized {label}.", "hwnd": target_hwnd}
 
-    def maximize_window(self, query: str | None = None) -> dict[str, Any]:
+    def maximize_window(self, query: str | None = None, hwnd: int | None = None) -> dict[str, Any]:
         """Maximize a matching window or the current foreground window."""
         user32 = _get_user32()
         if user32 is None:
             return {"success": False, "message": "Window management requires Windows."}
-        hwnd, win = self._resolve_target_hwnd(query)
-        if not hwnd:
+        target_hwnd, win = self._resolve_target_hwnd(query, hwnd=hwnd)
+        if not target_hwnd:
             return {"success": False, "message": f"No window matching '{query}' found."}
-        user32.ShowWindow(hwnd, SW_MAXIMIZE)
+        user32.ShowWindow(target_hwnd, SW_MAXIMIZE)
         label = win["title"] if win else "active window"
-        return {"success": True, "message": f"Maximized {label}.", "hwnd": hwnd}
+        return {"success": True, "message": f"Maximized {label}.", "hwnd": target_hwnd}
 
-    def close_window(self, query: str | None = None) -> dict[str, Any]:
+    def close_window(self, query: str | None = None, hwnd: int | None = None) -> dict[str, Any]:
         """Send WM_CLOSE to a matching window or the current foreground window."""
         user32 = _get_user32()
         if user32 is None:
             return {"success": False, "message": "Window management requires Windows."}
-        hwnd, win = self._resolve_target_hwnd(query)
-        if not hwnd:
+        target_hwnd, win = self._resolve_target_hwnd(query, hwnd=hwnd)
+        if not target_hwnd:
             return {"success": False, "message": f"No window matching '{query}' found."}
-        user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+        user32.PostMessageW(target_hwnd, WM_CLOSE, 0, 0)
         label = win["title"] if win else "active window"
-        return {"success": True, "message": f"Closed {label}.", "hwnd": hwnd}
+        return {"success": True, "message": f"Closed {label}.", "hwnd": target_hwnd}
+
+    def snap_window(
+        self, query_or_hwnd: str | int | None = None, side: str = "left"
+    ) -> dict[str, Any]:
+        """Focus a window (if specified) and snap it left or right via Win+Left / Win+Right."""
+        side_norm = side.strip().lower()
+        if side_norm not in ("left", "right"):
+            return {"success": False, "message": f"Invalid snap side '{side}'. Use 'left' or 'right'."}
+
+        if isinstance(query_or_hwnd, int):
+            focus_res = self.focus_window(hwnd=query_or_hwnd)
+            if not focus_res.get("success"):
+                return focus_res
+        elif isinstance(query_or_hwnd, str) and query_or_hwnd.strip():
+            focus_res = self.focus_window(query=query_or_hwnd)
+            if not focus_res.get("success"):
+                return focus_res
+
+        vk_dir = VK_LEFT if side_norm == "left" else VK_RIGHT
+        if not _send_key_combo(VK_LWIN, vk_dir):
+            return {"success": False, "message": "Window snapping requires Windows."}
+        return {"success": True, "message": f"Snapped window {side_norm}.", "side": side_norm}
+
+    def window_action(
+        self, action: str, target: str = "", hwnd: int | None = None
+    ) -> dict[str, Any]:
+        """Unified dispatcher for window management actions."""
+        act = action.strip().lower()
+        query: str | None = target.strip() or None
+        target_or_hwnd: str | int | None = hwnd if hwnd is not None else query
+
+        dispatch: dict[str, Any] = {
+            "focus": lambda: self.focus_window(query=query, hwnd=hwnd),
+            "minimize": lambda: self.minimize_window(query=query, hwnd=hwnd),
+            "maximize": lambda: self.maximize_window(query=query, hwnd=hwnd),
+            "close": lambda: self.close_window(query=query, hwnd=hwnd),
+            "snap_left": lambda: self.snap_window(target_or_hwnd, side="left"),
+            "snap_right": lambda: self.snap_window(target_or_hwnd, side="right"),
+            "minimize_all": self.minimize_all,
+            "desktop_next": self.virtual_desktop_next,
+            "desktop_prev": self.virtual_desktop_prev,
+        }
+        handler = dispatch.get(act)
+        if handler is None:
+            return {"success": False, "message": f"Unknown window action: '{action}'."}
+        return handler()
 
     def minimize_all(self) -> dict[str, Any]:
         """Toggle desktop / minimize all windows via Win+D."""

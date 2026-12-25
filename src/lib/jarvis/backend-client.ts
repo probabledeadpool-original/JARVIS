@@ -395,6 +395,14 @@ export const jarvisApi = {
   // Windows OS Control
   osCommand: (text: string) =>
     post<Record<string, unknown>>("/api/os/command", { text }, 12000),
+  osWindowAction: (action: string, target?: string, hwnd?: number) =>
+    post<Record<string, unknown>>("/api/os/window", {
+      action,
+      ...(target !== undefined ? { target } : {}),
+      ...(hwnd !== undefined ? { hwnd } : {}),
+    }),
+  osOperateScreen: (instruction: string) =>
+    post<Record<string, unknown>>("/api/os/operate", { instruction }, 30000),
   osApps: (refresh = false) =>
     get<{ apps: Array<Record<string, unknown>> }>(
       `/api/os/apps?refresh=${refresh}`

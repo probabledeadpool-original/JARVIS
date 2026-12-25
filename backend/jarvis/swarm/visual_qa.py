@@ -62,7 +62,21 @@ class VisualQALoop:
                     browser = None
 
             if browser is None:
-                browser = await pw.chromium.launch(headless=True)
+                try:
+                    browser = await pw.chromium.launch(headless=True)
+                except Exception as exc:
+                    return {
+                        "url": url,
+                        "status": "playwright_browser_missing",
+                        "console_errors": [],
+                        "page_errors": [],
+                        "desktop_screenshot_b64": "",
+                        "mobile_screenshot_b64": "",
+                        "fix_instructions": (
+                            f"Playwright browser unavailable ({exc}); "
+                            "run `python -m playwright install chromium` or start Chrome with --remote-debugging-port=9222."
+                        ),
+                    }
 
             context = None
             page = None

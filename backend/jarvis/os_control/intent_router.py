@@ -43,7 +43,7 @@ _SYSTEM_PROMPT = (
     "close_window, minimize_all, virtual_desktop_next, virtual_desktop_prev, "
     "set_volume, volume_up, volume_down, mute_audio, media_play_pause, "
     "media_next, media_prev, set_brightness, lock_screen, battery_status, "
-    "take_screenshot, list_windows, list_apps, unknown."
+    "take_screenshot, list_windows, list_apps, operate_screen, unknown."
 )
 
 _ALLOWED_ACTIONS = {
@@ -68,6 +68,7 @@ _ALLOWED_ACTIONS = {
     "take_screenshot",
     "list_windows",
     "list_apps",
+    "operate_screen",
     "unknown",
 }
 
@@ -199,6 +200,26 @@ def _compile_rules() -> list[tuple[re.Pattern[str], PatternHandler]]:
                 action="close_window",
                 target=normalize_app_query(m.group(1)) if m.group(1) else None,
             ),
+        ),
+        # Screen-Vision OS Operator (multi-step app+action, screen reading, GUI actions)
+        (
+            re.compile(r"^(?:open|launch|start|run)\s+(.+?)\s+(?:and|then)\s+(.+)$", re.I),
+            lambda m: OSIntent(
+                action="operate_screen",
+                target=normalize_app_query(m.group(1)),
+                value=m.group(2).strip(),
+            ),
+        ),
+        (
+            re.compile(
+                r"^(?:what(?:'s| is) on (?:my |the )?screen|read (?:my |the )?screen|describe (?:my |the )?screen)(?:.*)$",
+                re.I,
+            ),
+            lambda m: OSIntent(action="operate_screen", value=m.group(0).strip()),
+        ),
+        (
+            re.compile(r"^(?:click|double[- ]?click|type|press|scroll)\s+(.+)$", re.I),
+            lambda m: OSIntent(action="operate_screen", value=m.group(0).strip()),
         ),
         # App launching
         (

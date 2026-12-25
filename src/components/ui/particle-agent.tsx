@@ -1202,10 +1202,20 @@ interface MouthShape {
   wide: number;
 }
 
+export interface GazeTarget {
+  x: number;
+  y: number;
+  detected?: boolean;
+}
+
 interface Options {
   /** `prefers-reduced-motion`: draw settled frames only, no loop. */
   reduced: boolean;
   pointer: { readonly current: PointerState };
+  /** Camera gaze target in normalized space (-1..1). Overrides pointer when detected. */
+  gaze?: { readonly current: GazeTarget | null };
+  /** Whether head/gaze tracking is enabled. */
+  followCursorRef?: { readonly current: boolean };
   /** Microphone loudness, 0..1. Only read in the "voice" state. */
   level: { readonly current: number };
   /**
@@ -1232,7 +1242,7 @@ function compile(gl: WebGLRenderingContext, type: number, source: string) {
 const clamp = (x: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, x));
 
 /** Returns null where WebGL is unavailable; the page stands without it. */
-function createFigure(canvas: HTMLCanvasElement, { reduced, pointer, level, rig, mouth }: Options): FigureEngine | null {
+function createFigure(canvas: HTMLCanvasElement, { reduced, pointer, gaze, followCursorRef, level, rig, mouth }: Options): FigureEngine | null {
   const gl = canvas.getContext("webgl", { alpha: true, antialias: false, premultipliedAlpha: true });
   if (!gl) return null;
 
@@ -1471,23 +1481,38 @@ function createFigure(canvas: HTMLCanvasElement, { reduced, pointer, level, rig,
     const heard = state === "voice" ? clamp(level.current, 0, 1) : 0;
     loud += (heard - loud) * Math.min(1, dt * (heard > loud ? 20 : 6));
 
-    // The pointer, converted from viewport pixels to shape units around the
-    // figure's centre. Use the cached rect and only re-measure after scroll/resize.
-    const { x, y, on } = pointer.current;
-    if (on && rectDirty) syncRect();
-    const ux = (x - rectLeft - frame.cx) / frame.unit;
-    const uy = -(y - rectTop - frame.cy) / frame.unit;
-    presence += ((on ? 1 : 0) - presence) * Math.min(1, dt * 5);
-    if (on) {
-      const quick = Math.min(1, dt * 12);
-      pointerX += (ux - pointerX) * quick;
-      pointerY += (uy - pointerY) * quick;
+    // Camera gaze takes priority when a person is detected and cursor/gaze tracking is enabled.
+    const gazeNow = gaze?.current;
+    const useGaze = Boolean(gazeNow?.detected) && (followCursorRef?.current ?? true);
+    if (useGaze && gazeNow) {
+      const gx = clamp(gazeNow.x * 1.15, -2.5, 2.5);
+      const gy = clamp(gazeNow.y * 0.9, -2.0, 2.0);
+      presence += (1 - presence) * Math.min(1, dt * 5);
+      const quick = Math.min(1, dt * 8);
+      pointerX += (gx - pointerX) * quick;
+      pointerY += (gy - pointerY) * quick;
+      const lazy = Math.min(1, dt * 3);
+      lookX += (clamp(gx / 3.5, -1, 1) - lookX) * lazy;
+      lookY += (clamp(-gy / 3, -1, 1) - lookY) * lazy;
+    } else {
+      // The pointer, converted from viewport pixels to shape units around the
+      // figure's centre. Use the cached rect and only re-measure after scroll/resize.
+      const { x, y, on } = pointer.current;
+      if (on && rectDirty) syncRect();
+      const ux = (x - rectLeft - frame.cx) / frame.unit;
+      const uy = -(y - rectTop - frame.cy) / frame.unit;
+      presence += ((on ? 1 : 0) - presence) * Math.min(1, dt * 5);
+      if (on) {
+        const quick = Math.min(1, dt * 12);
+        pointerX += (ux - pointerX) * quick;
+        pointerY += (uy - pointerY) * quick;
+      }
+      // Where the head looks: toward the pointer, lazily, and back to centre
+      // once it has left.
+      const lazy = Math.min(1, dt * 3);
+      lookX += ((on ? clamp(ux / 3.5, -1, 1) : 0) - lookX) * lazy;
+      lookY += ((on ? clamp(-uy / 3, -1, 1) : 0) - lookY) * lazy;
     }
-    // Where the head looks: toward the pointer, lazily, and back to centre
-    // once it has left.
-    const lazy = Math.min(1, dt * 3);
-    lookX += ((on ? clamp(ux / 3.5, -1, 1) : 0) - lookX) * lazy;
-    lookY += ((on ? clamp(-uy / 3, -1, 1) : 0) - lookY) * lazy;
 
     rippleAge += dt;
   };
@@ -1717,6 +1742,8 @@ export interface ParticleAgentProps {
   levelRef?: { readonly current: number };
   /** Turn the head toward the cursor while idle. Default true. */
   followCursor?: boolean;
+  /** Optional camera gaze target from the vision daemon. */
+  gazeTarget?: GazeTarget | null;
   /**
    * Size and place it with this, e.g. "h-[600px] w-full" or "absolute
    * inset-0". The figure fills about 80% of its height.
@@ -1729,12 +1756,17 @@ export function ParticleAgent({
   level,
   levelRef,
   followCursor = true,
+  gazeTarget = null,
   className,
 }: ParticleAgentProps) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const slot = useRef<HTMLDivElement>(null);
   const engine = useRef<FigureEngine | null>(null);
   const pointer = useRef<PointerState>({ x: 0, y: 0, on: false });
+  const gazeRef = useRef<GazeTarget | null>(gazeTarget);
+  gazeRef.current = gazeTarget;
+  const followCursorRef = useRef(followCursor);
+  followCursorRef.current = followCursor;
   const loudness = useRef(0);
   const levelRefProp = useRef(levelRef);
   levelRefProp.current = levelRef;
@@ -1749,7 +1781,13 @@ export function ParticleAgent({
     const el = canvas.current;
     const home = slot.current;
     if (!el || !home) return;
-    const figure = createFigure(el, { reduced, pointer, level: levelSource.current });
+    const figure = createFigure(el, {
+      reduced,
+      pointer,
+      gaze: gazeRef,
+      followCursorRef,
+      level: levelSource.current,
+    });
     if (!figure) return;
     engine.current = figure;
 

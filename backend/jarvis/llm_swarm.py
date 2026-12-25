@@ -82,10 +82,14 @@ class OpenRouterSwarm:
         base_url: str | None = None,
         timeout: float = 45.0,
         client: httpx.AsyncClient | None = None,
+        gemini_api_key: str | None = None,
     ) -> None:
         settings = get_settings()
         self.api_key = (
             api_key if api_key is not None else settings.openrouter_api_key
+        )
+        self.gemini_api_key = (
+            gemini_api_key if gemini_api_key is not None else settings.gemini_api_key
         )
         self.base_url = (
             base_url if base_url is not None else settings.openrouter_base_url
@@ -143,11 +147,14 @@ class OpenRouterSwarm:
             }
             content_out = json.dumps(payload)
         else:
-            snippet = last_text[:200] if last_text else "ready"
-            content_out = (
-                f"[JARVIS Local Synthesis | tier={tier} | {reason}] "
-                f"Processed request: {snippet}"
-            )
+            snippet = last_text[:180].strip() if last_text else ""
+            if snippet:
+                content_out = (
+                    f"My cloud models are momentarily unreachable, so I'm running locally. "
+                    f"I caught your request regarding \"{snippet}\" — give me a moment and try again shortly."
+                )
+            else:
+                content_out = "I'm online in local mode right now. Cloud models are momentarily unreachable, so feel free to try again in a moment."
 
         return SwarmResponse(
             content=content_out,
@@ -159,6 +166,214 @@ class OpenRouterSwarm:
     def _models_for_tier(self, tier: str) -> list[str]:
         swarm_models = get_settings().swarm_models
         return swarm_models.get(tier) or SWARM_MODELS.get(tier) or swarm_models.get("triage") or SWARM_MODELS["triage"]
+
+    def _gemini_models_for_tier(self, tier: str) -> list[str]:
+        settings = get_settings()
+        primary_gemma = settings.gemini_gemma_model or "gemma-4-26b-a4b-it"
+        if tier in {"voice_fast", "triage"}:
+            return ["gemini-2.5-flash", "gemini-flash-latest", primary_gemma, "gemma-4-31b-it"]
+        return [primary_gemma, "gemini-2.5-flash", "gemini-flash-latest", "gemma-4-31b-it"]
+
+    async def _chat_gemini(
+        self,
+        tier: str,
+        messages: list[dict[str, Any]],
+        temperature: float = 0.3,
+        max_tokens: int = 1024,
+        images: list[str] | None = None,
+        json_mode: bool = False,
+    ) -> SwarmResponse | None:
+        if not self.gemini_api_key:
+            return None
+
+        system_parts: list[dict[str, str]] = []
+        contents: list[dict[str, Any]] = []
+        for msg in messages:
+            role = str(msg.get("role", "user")).lower()
+            raw_content = msg.get("content", "")
+            text = (
+                " ".join(str(p.get("text", "")) for p in raw_content if isinstance(p, dict))
+                if isinstance(raw_content, list)
+                else str(raw_content)
+            )
+            if role == "system":
+                if text.strip():
+                    system_parts.append({"text": text})
+                continue
+            gemini_role = "model" if role == "assistant" else "user"
+            contents.append({"role": gemini_role, "parts": [{"text": text}]})
+
+        if not contents:
+            contents = [{"role": "user", "parts": [{"text": "Hello"}]}]
+
+        if images:
+            for img in images:
+                b64 = img.split(",", 1)[-1] if img.startswith("data:") else img
+                if not b64.startswith(("http://", "https://")):
+                    contents[-1]["parts"].append(
+                        {"inlineData": {"mimeType": "image/jpeg", "data": b64}}
+                    )
+
+        gen_config: dict[str, Any] = {
+            "temperature": temperature,
+            "maxOutputTokens": max_tokens,
+        }
+        if json_mode:
+            gen_config["responseMimeType"] = "application/json"
+
+        if not system_parts:
+            system_parts.append(
+                {
+                    "text": (
+                        "You are J.A.R.V.I.S., a calm, sharp, witty, human-sounding personal AI "
+                        "operating system. Reply naturally in 1 to 3 crisp sentences with zero "
+                        "markdown clutter or robotic disclaimers."
+                    )
+                }
+            )
+
+        payload: dict[str, Any] = {
+            "contents": contents,
+            "generationConfig": gen_config,
+            "systemInstruction": {"parts": system_parts},
+        }
+
+        for model in self._gemini_models_for_tier(tier):
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            try:
+                resp = await self._client.post(
+                    url, params={"key": self.gemini_api_key}, json=payload, timeout=8.0
+                )
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                logger.warning("Gemini transport error on %s: %s", model, exc)
+                continue
+
+            if resp.status_code in _RETRYABLE_STATUS_CODES or resp.status_code >= 400:
+                logger.warning("Gemini HTTP %s on %s", resp.status_code, model)
+                continue
+
+            try:
+                data = resp.json()
+            except (ValueError, json.JSONDecodeError):
+                continue
+
+            candidates = data.get("candidates") or []
+            if not candidates:
+                continue
+            parts = (candidates[0].get("content") or {}).get("parts") or []
+            # Exclude reasoning/thought parts (e.g. Gemma 4 thinking tokens) so TTS/HUD stays clean
+            answer_parts = [
+                str(p.get("text", ""))
+                for p in parts
+                if isinstance(p, dict) and not p.get("thought") and p.get("text")
+            ]
+            if not answer_parts:
+                answer_parts = [
+                    str(p.get("text", ""))
+                    for p in parts
+                    if isinstance(p, dict) and p.get("text")
+                ]
+            text_out = "".join(answer_parts).strip()
+            if not text_out:
+                continue
+
+            return SwarmResponse(
+                content=text_out,
+                model=model,
+                tier=tier,
+                fallback=False,
+                usage=data.get("usageMetadata") or {},
+                raw=data,
+            )
+        return None
+
+    async def gemini_live_turn(
+        self,
+        prompt: str | None = None,
+        audio_b64: str | None = None,
+        mime_type: str = "audio/pcm;rate=16000",
+        system_instruction: str | None = None,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        """Run a bidirectional turn against Gemini 4 Live (BidiGenerateContent WebSocket)."""
+        if not self.gemini_api_key:
+            return {
+                "ok": False,
+                "error": "GEMINI_API_KEY is not configured.",
+                "model": model or get_settings().gemini_live_model,
+            }
+
+        try:
+            import asyncio
+            import websockets  # type: ignore[import-not-found]
+        except ImportError:
+            return {"ok": False, "error": "websockets package not installed."}
+
+        target_model = model or get_settings().gemini_live_model or "models/gemini-4-live"
+        if not target_model.startswith("models/"):
+            target_model = f"models/{target_model}"
+
+        ws_url = (
+            "wss://generativelanguage.googleapis.com/ws/"
+            "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+            f"?key={self.gemini_api_key}"
+        )
+
+        setup_cfg: dict[str, Any] = {
+            "model": target_model,
+            "generationConfig": {"responseModalities": ["AUDIO"]},
+            "outputAudioTranscription": {},
+        }
+        if system_instruction:
+            setup_cfg["systemInstruction"] = {"parts": [{"text": system_instruction}]}
+
+        parts: list[dict[str, Any]] = []
+        if prompt:
+            parts.append({"text": prompt})
+        if audio_b64:
+            parts.append({"inlineData": {"mimeType": mime_type, "data": audio_b64}})
+        if not parts:
+            parts.append({"text": "Hello JARVIS."})
+
+        audio_chunks: list[bytes] = []
+        transcript_parts: list[str] = []
+
+        async with websockets.connect(ws_url, open_timeout=15) as ws:
+            await ws.send(json.dumps({"setup": setup_cfg}))
+            await asyncio.wait_for(ws.recv(), timeout=10)
+            await ws.send(
+                json.dumps(
+                    {
+                        "clientContent": {
+                            "turns": [{"role": "user", "parts": parts}],
+                            "turnComplete": True,
+                        }
+                    }
+                )
+            )
+            for _ in range(80):
+                raw_msg = await asyncio.wait_for(ws.recv(), timeout=15)
+                msg = json.loads(raw_msg)
+                sc = msg.get("serverContent") or {}
+                for p in (sc.get("modelTurn") or {}).get("parts") or []:
+                    inline = p.get("inlineData") or {}
+                    if inline.get("data"):
+                        audio_chunks.append(base64.b64decode(inline["data"]))
+                out_tx = (sc.get("outputTranscription") or {}).get("text")
+                if out_tx:
+                    transcript_parts.append(out_tx)
+                if sc.get("turnComplete"):
+                    break
+
+        combined_audio = b"".join(audio_chunks)
+        return {
+            "ok": True,
+            "model": target_model,
+            "transcript": "".join(transcript_parts).strip(),
+            "audio_b64": base64.b64encode(combined_audio).decode("ascii") if combined_audio else "",
+            "audio_mime": "audio/pcm;rate=24000",
+            "audio_bytes": len(combined_audio),
+        }
 
     async def chat(
         self,
@@ -172,6 +387,16 @@ class OpenRouterSwarm:
         """Send a chat completion request, failing over across configured swarm models."""
         models = self._models_for_tier(tier)
         if not self.api_key:
+            gemini_resp = await self._chat_gemini(
+                tier=tier,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                images=images,
+                json_mode=json_mode,
+            )
+            if gemini_resp is not None:
+                return gemini_resp
             return self._local_chat_fallback(
                 tier=tier,
                 messages=messages,

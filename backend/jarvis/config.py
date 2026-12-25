@@ -121,6 +121,9 @@ class Settings(BaseModel):
     worktrees_dir: Path = Field(default_factory=lambda: BACKEND_DIR / ".worktrees")
     openrouter_api_key: str = ""
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
+    gemini_api_key: str = ""
+    gemini_gemma_model: str = "gemma-4-26b-a4b-it"
+    gemini_live_model: str = "models/gemini-4-live"
     serpapi_api_key: str = ""
     mem0_api_key: str = ""
     chrome_cdp_url: str = "http://127.0.0.1:9222"
@@ -165,6 +168,11 @@ class Settings(BaseModel):
                 "OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"
             )
             or "https://openrouter.ai/api/v1",
+            "gemini_api_key": _get("GEMINI_API_KEY", ""),
+            "gemini_gemma_model": _get("GEMINI_GEMMA_MODEL", "gemma-4-26b-a4b-it")
+            or "gemma-4-26b-a4b-it",
+            "gemini_live_model": _get("GEMINI_LIVE_MODEL", "models/gemini-4-live")
+            or "models/gemini-4-live",
             "serpapi_api_key": _get("SERPAPI_API_KEY", ""),
             "mem0_api_key": _get("MEM0_API_KEY", ""),
             "chrome_cdp_url": _get("CHROME_CDP_URL", "http://127.0.0.1:9222")

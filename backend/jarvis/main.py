@@ -79,6 +79,7 @@ class JarvisRuntime:
         self.swarm = OpenRouterSwarm(
             api_key=self.settings.openrouter_api_key,
             base_url=self.settings.openrouter_base_url,
+            gemini_api_key=self.settings.gemini_api_key,
         )
         self.memory = MemoryLayer(
             db=self.db,
@@ -445,6 +446,17 @@ class OSCommandRequest(BaseModel):
     text: str
 
 
+class OSOperateRequest(BaseModel):
+    instruction: str
+    max_steps: int = 3
+
+
+class OSWindowRequest(BaseModel):
+    action: str
+    target: str = ""
+    hwnd: int | None = None
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -639,6 +651,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         return {
             **resp.model_dump(),
+            "reply": resp.content,
             "memory_used": len(memory_hits),
             "screen_frames_used": len(images or []),
         }
@@ -667,6 +680,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         raw_audio = result.pop("audio_bytes", b"") or b""
         result["audio_b64"] = base64.b64encode(raw_audio).decode("ascii") if raw_audio else ""
         return result
+
+    @fastapi_app.post("/api/voice/live")
+    async def voice_live(req: VoiceTurnRequest) -> dict[str, Any]:
+        """Run a bidirectional turn on Gemini 4 Live (models/gemini-4-live)."""
+        rt = _rt(fastapi_app)
+        if req.wake:
+            await rt.state_machine.wake(reason="voice_live")
+        if rt.state_machine.is_muted:
+            return {"ok": False, "muted": True, "error": "JARVIS is in Hard Mute."}
+        return await rt.swarm.gemini_live_turn(
+            prompt=req.text,
+            audio_b64=req.audio_b64,
+            mime_type=req.mime_type,
+            system_instruction=req.system_prompt,
+        )
 
     @fastapi_app.get("/api/cameras/stream")
     async def cameras_stream() -> StreamingResponse:
@@ -1197,6 +1225,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def os_command(req: OSCommandRequest) -> dict[str, Any]:
         result = await _rt(fastapi_app).os_control.route_and_execute(req.text)
         return result.model_dump()
+
+    @fastapi_app.post("/api/os/operate")
+    async def os_operate(req: OSOperateRequest) -> dict[str, Any]:
+        return await _rt(fastapi_app).os_control.operate_screen(
+            req.instruction, max_steps=req.max_steps
+        )
+
+    @fastapi_app.post("/api/os/window")
+    async def os_window(req: OSWindowRequest) -> dict[str, Any]:
+        return await _rt(fastapi_app).os_control.window_action(
+            action=req.action,
+            target=req.target,
+            hwnd=req.hwnd,
+        )
 
     @fastapi_app.get("/api/os/apps")
     async def os_apps(refresh: bool = Query(default=False)) -> dict[str, Any]:

@@ -36,6 +36,52 @@ function buildSystemPrompt(sources: SearchContextItem[]): string {
   return `${BASE_SYSTEM_PROMPT}\n\nRelevant live web search results:\n${formatted}`;
 }
 
+async function callJarvisBackend(
+  message: string,
+  sources: SearchContextItem[],
+  history: { role: "user" | "assistant"; content: string }[]
+): Promise<string | null> {
+  const backendUrl = (
+    process.env.JARVIS_BACKEND_URL ||
+    process.env.NEXT_PUBLIC_JARVIS_BACKEND_URL ||
+    "http://127.0.0.1:8765"
+  ).replace(/\/+$/, "");
+  const token =
+    process.env.JARVIS_API_TOKEN ||
+    process.env.NEXT_PUBLIC_JARVIS_API_TOKEN ||
+    "";
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await fetch(`${backendUrl}/api/chat`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { "X-Jarvis-Token": token } : {}),
+      },
+      signal: controller.signal,
+      body: JSON.stringify({
+        message,
+        tier: "fast",
+        include_memory: true,
+        include_screen: false,
+        sources,
+        history: history.slice(-6),
+      }),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { reply?: unknown };
+    return typeof data?.reply === "string" && data.reply.trim()
+      ? data.reply.trim()
+      : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function callGemini(
   message: string,
   sources: SearchContextItem[],
@@ -44,41 +90,66 @@ async function callGemini(
   const key = process.env.GEMINI_API_KEY;
   if (!key) return null;
 
-  try {
-    const contents = [
-      ...history.slice(-6).map((h) => ({
-        role: h.role === "assistant" ? "model" : "user",
-        parts: [{ text: h.content }],
-      })),
-      { role: "user", parts: [{ text: message }] },
-    ];
+  const contents = [
+    ...history.slice(-6).map((h) => ({
+      role: h.role === "assistant" ? "model" : "user",
+      parts: [{ text: h.content }],
+    })),
+    { role: "user", parts: [{ text: message }] },
+  ];
 
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${key}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        signal: AbortSignal.timeout(6000),
-        body: JSON.stringify({
-          system_instruction: {
-            parts: [{ text: buildSystemPrompt(sources) }],
-          },
-          contents,
-          generationConfig: {
-            maxOutputTokens: 200,
-            temperature: 0.6,
-          },
-        }),
-      }
-    );
+  const models = [
+    "gemini-2.5-flash",
+    process.env.GEMINI_GEMMA_MODEL || "gemma-4-26b-a4b-it",
+  ];
 
-    if (!res.ok) return null;
-    const data = await res.json();
-    const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-    return typeof text === "string" ? text.trim() : null;
-  } catch {
-    return null;
+  for (const model of models) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+          model
+        )}:generateContent?key=${key}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: controller.signal,
+          body: JSON.stringify({
+            system_instruction: {
+              parts: [{ text: buildSystemPrompt(sources) }],
+            },
+            contents,
+            generationConfig: {
+              maxOutputTokens: 250,
+              temperature: 0.6,
+            },
+          }),
+        }
+      );
+
+      if (!res.ok) continue;
+      const data = await res.json();
+      const parts = Array.isArray(data?.candidates?.[0]?.content?.parts)
+        ? (data.candidates[0].content.parts as Array<{
+            text?: string;
+            thought?: boolean;
+          }>)
+        : [];
+      const text = parts
+        .filter((p) => !p.thought && typeof p.text === "string")
+        .map((p) => p.text)
+        .join("")
+        .trim();
+      if (text) return text;
+    } catch {
+      // Try next model
+    } finally {
+      clearTimeout(timer);
+    }
   }
+
+  return null;
 }
 
 async function callOpenAI(
@@ -178,6 +249,14 @@ export async function POST(request: NextRequest) {
         { reply: "Say or type something for me to work on." },
         { status: 400 }
       );
+    }
+
+    const backendReply = await callJarvisBackend(message, sources, history);
+    if (backendReply) {
+      return NextResponse.json({
+        reply: backendReply,
+        provider: "jarvis-backend",
+      });
     }
 
     const geminiReply = await callGemini(message, sources, history);

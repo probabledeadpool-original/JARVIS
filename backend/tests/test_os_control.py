@@ -17,7 +17,7 @@ if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
 from jarvis.events import EventBus, EventType, JarvisEvent
-from jarvis.os_control import OSActionResult, OSControlService, OSIntent
+from jarvis.os_control import OSActionResult, OSControlService, OSIntent, ScreenOperator
 from jarvis.os_control.app_launcher import AppEntry, AppLauncher, normalize_app_query
 from jarvis.os_control.intent_router import OSIntentRouter
 from jarvis.os_control.system_controls import SystemControls
@@ -325,5 +325,146 @@ def test_os_control_service_route_and_execute_emits_events() -> None:
 
         assert len(emitted) == 3
         assert all(ev.type == EventType.SYSTEM_STATUS for ev in emitted)
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# ScreenOperator & Window Action Tests
+# ---------------------------------------------------------------------------
+
+
+def test_screen_operator_executes_gui_actions() -> None:
+    async def _run() -> None:
+        plan = {
+            "actions": [
+                {"type": "click", "x": 500, "y": 300},
+                {"type": "double_click", "x": 520, "y": 320},
+                {"type": "type_text", "text": "25*48"},
+                {"type": "press_key", "key": "enter"},
+                {"type": "hotkey", "keys": ["ctrl", "c"]},
+                {"type": "scroll", "x": 500, "y": 300, "delta": -120},
+                {"type": "answer", "text": "Result is 1200."},
+            ],
+            "summary": "Calculated 25 * 48 = 1200.",
+            "done": True,
+        }
+        mock_swarm = MagicMock()
+        mock_swarm.chat = AsyncMock(
+            return_value=SimpleNamespace(content=json.dumps(plan))
+        )
+
+        mock_user32 = MagicMock()
+        op = ScreenOperator(swarm=mock_swarm)
+
+        with (
+            patch(
+                "jarvis.os_control.screen_operator._capture_screen_sync",
+                return_value=("ZmFrZV9qcGVn", 1920, 1080),
+            ),
+            patch(
+                "jarvis.os_control.screen_operator._get_user32",
+                return_value=mock_user32,
+            ),
+        ):
+            res = await op.operate("calculate 25 * 48")
+
+        assert res["ok"] is True
+        assert res["instruction"] == "calculate 25 * 48"
+        assert res["summary"] == "Calculated 25 * 48 = 1200."
+        assert len(res["actions_executed"]) == 7
+        assert all(a["ok"] is True for a in res["actions_executed"])
+
+        mock_swarm.chat.assert_awaited_once()
+        mock_user32.SetCursorPos.assert_any_call(500, 300)
+        mock_user32.SetCursorPos.assert_any_call(520, 320)
+        assert mock_user32.SendInput.called
+        assert mock_user32.keybd_event.called
+        mock_user32.mouse_event.assert_any_call(0x0800, 0, 0, -120, 0)
+
+    asyncio.run(_run())
+
+
+def test_window_manager_snap_and_window_action() -> None:
+    wm = WindowManager()
+    fake_windows = [
+        {
+            "hwnd": 777,
+            "title": "Calculator",
+            "pid": 1234,
+            "process_name": "CalculatorApp.exe",
+            "is_minimized": False,
+            "is_maximized": False,
+        }
+    ]
+    mock_user32 = MagicMock()
+    mock_user32.IsIconic.return_value = 0
+    mock_user32.GetForegroundWindow.return_value = 777
+    mock_user32.GetWindowThreadProcessId.side_effect = [10, 20, 10, 20, 10, 20]
+    mock_user32.AttachThreadInput.return_value = 1
+
+    mock_kernel32 = MagicMock()
+    mock_kernel32.GetCurrentThreadId.return_value = 30
+
+    with (
+        patch.object(wm, "list_windows", return_value=fake_windows),
+        patch("jarvis.os_control.window_manager._get_user32", return_value=mock_user32),
+        patch("jarvis.os_control.window_manager._get_kernel32", return_value=mock_kernel32),
+    ):
+        snap_l = wm.window_action("snap_left", target="calculator")
+        assert snap_l["success"] is True
+        assert snap_l["side"] == "left"
+
+        snap_r = wm.window_action("snap_right", hwnd=777)
+        assert snap_r["success"] is True
+        assert snap_r["side"] == "right"
+
+        assert wm.window_action("focus", hwnd=777)["success"] is True
+        assert wm.window_action("minimize", target="calculator")["success"] is True
+        assert wm.window_action("maximize", target="calculator")["success"] is True
+        assert wm.window_action("close", target="calculator")["success"] is True
+        assert wm.window_action("minimize_all")["success"] is True
+        assert wm.window_action("desktop_next")["success"] is True
+        assert wm.window_action("desktop_prev")["success"] is True
+
+        bad = wm.window_action("spin_around")
+        assert bad["success"] is False
+
+
+def test_service_operate_screen_and_intent_routing() -> None:
+    async def _run() -> None:
+        bus = EventBus()
+        emitted: list[JarvisEvent] = []
+        bus.subscribe(EventType.SYSTEM_STATUS, emitted.append)
+
+        mock_launcher = MagicMock(spec=AppLauncher)
+        mock_launcher.launch_app.return_value = {"success": True, "message": "Launched calculator."}
+
+        mock_operator = MagicMock(spec=ScreenOperator)
+        mock_operator.operate = AsyncMock(
+            return_value={
+                "ok": True,
+                "instruction": "calculate 25 * 48",
+                "actions_executed": [{"type": "type_text", "ok": True}],
+                "summary": "Typed 25 * 48.",
+            }
+        )
+
+        service = OSControlService(
+            event_bus=bus,
+            app_launcher=mock_launcher,
+            screen_operator=mock_operator,
+        )
+
+        r1 = await service.route_and_execute("open calculator and calculate 25 * 48")
+        assert r1.success is True
+        assert r1.action == "operate_screen"
+        mock_launcher.launch_app.assert_called_once_with("calculator")
+        mock_operator.operate.assert_awaited_once_with("calculate 25 * 48", max_steps=3)
+
+        r2 = await service.route_and_execute("what's on my screen")
+        assert r2.success is True
+        assert r2.action == "operate_screen"
+        assert len(emitted) == 2
 
     asyncio.run(_run())

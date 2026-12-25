@@ -189,3 +189,53 @@ def test_spatial_gesture_controller() -> None:
         assert sm.is_muted is True
 
     asyncio.run(_run())
+
+
+def test_camera_face_gaze_detection_and_throttled_event(tmp_path: Path) -> None:
+    async def _run() -> None:
+        bus = EventBus()
+        sm = StateMachine(event_bus=bus, initial_state=JarvisState.ACTIVE)
+        db = Database(tmp_path / "gaze_test.db")
+        await db.init()
+        swarm = OpenRouterSwarm(api_key="")
+        settings = Settings(camera_sources=[0])
+
+        events: list[JarvisEvent] = []
+        bus.subscribe(EventType.SYSTEM_STATUS, events.append)
+
+        cam = CameraWatchdog(settings, sm, bus, db, swarm)
+
+        class _FakeCascade:
+            def empty(self) -> bool:
+                return False
+
+            def detectMultiScale(self, *_args, **_kwargs):
+                # Face centered at x=160, y=120 in a 640x480 frame
+                return [(110, 70, 100, 100)]
+
+        cam._face_cascade_attempted = True
+        cam._face_cascade = _FakeCascade()
+
+        class _FakeCv2:
+            @staticmethod
+            def cvtColor(frame, _code):
+                return frame
+
+            COLOR_BGR2GRAY = 6
+
+        gaze = cam._detect_face_gaze_sync(_FakeCv2(), gray_raw=None, frame_shape=(480, 640, 3))
+        assert gaze is not None
+        assert gaze["detected"] is True
+        # cx=160 / 640 = 0.25 -> mirrored x = 1 - 2*0.25 = 0.5
+        assert gaze["x"] == pytest.approx(0.5)
+        assert gaze["y"] == pytest.approx(0.5)
+
+        await cam._maybe_emit_gaze(gaze)
+        await cam._maybe_emit_gaze(gaze)  # throttled within 100ms
+        assert len(events) == 1
+        assert events[0].payload["gaze_target"] == gaze
+
+        await db.close()
+        await swarm.aclose()
+
+    asyncio.run(_run())
