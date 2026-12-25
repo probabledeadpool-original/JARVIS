@@ -1,0 +1,36 @@
+{
+  "manifest_version": 3,
+  "name": "J.A.R.V.I.S. Unread Message Harvester",
+  "version": "1.0.0",
+  "description": "Streams unread messages from Gmail, WhatsApp Web, Discord, and Slack to the local J.A.R.V.I.S. triage bridge.",
+  "permissions": [
+    "storage",
+    "tabs",
+    "alarms",
+    "activeTab",
+    "scripting"
+  ],
+  "host_permissions": [
+    "https://mail.google.com/*",
+    "https://web.whatsapp.com/*",
+    "https://discord.com/*",
+    "https://app.slack.com/*",
+    "https://*/*",
+    "http://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://mail.google.com/*",
+        "https://web.whatsapp.com/*",
+        "https://discord.com/*",
+        "https://app.slack.com/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

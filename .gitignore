@@ -19,3 +19,15 @@
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# python / jarvis backend
+backend/.venv/
+backend/__pycache__/
+backend/*.db
+backend/*.db-wal
+backend/*.db-shm
+backend/.worktrees/
+backend/forged_tools/*.pyc
+__pycache__/
+*.pyc
+.pytest_cache/
