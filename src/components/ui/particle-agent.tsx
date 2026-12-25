@@ -1247,12 +1247,14 @@ function createFigure(canvas: HTMLCanvasElement, { reduced, pointer, level, rig,
   gl.useProgram(program);
 
   // FINE GRAIN. The figure is meant to read as dust, not as dots, so there
-  // are a great many particles and each is about a pixel. Fewer on small
-  // screens: the figure is drawn smaller there, so the same count would only
-  // pile grains on top of each other.
-  const surface = window.innerWidth < 640 ? 30000 : 70000;
+  // are a great many particles and each is about a pixel. Fewer on small or
+  // low-core devices to keep frame times fast while staying visually dense.
+  const lowPower =
+    window.innerWidth < 640 ||
+    (typeof navigator !== "undefined" && navigator.hardwareConcurrency > 0 && navigator.hardwareConcurrency <= 4);
+  const surface = lowPower ? 28000 : 52000;
   const eyes = 2400;
-  const rings = 18000;
+  const rings = lowPower ? 9000 : 12000;
   // Per arm: the tube, then the hand. The hand needs enough grains to draw a
   // line clean across a page.
   const tube = 3600;
@@ -1322,8 +1324,10 @@ function createFigure(canvas: HTMLCanvasElement, { reduced, pointer, level, rig,
     for (let i = 0; i < count * 3; i++) pos[i] = (Math.random() - 0.5) * 6;
   }
 
+  const buffers: (WebGLBuffer | null)[] = [];
   const attribute = (name: string, data: Float32Array, usage: number, size = 3) => {
     const buffer = gl.createBuffer();
+    buffers.push(buffer);
     const location = gl.getAttribLocation(program, name);
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
     gl.bufferData(gl.ARRAY_BUFFER, data, usage);
@@ -1391,16 +1395,62 @@ function createFigure(canvas: HTMLCanvasElement, { reduced, pointer, level, rig,
   let rippleStrength = 0;
   let loud = 0;
 
+  // Settled fast-path: once springs converge, skip both the CPU spring loop
+  // and the per-frame GPU bufferSubData upload until pulse() wakes them.
+  let settled = reduced;
+  let posDirty = false;
+
+  // Cached canvas bounding rect to avoid forced synchronous layout per frame.
+  let rectLeft = 0;
+  let rectTop = 0;
+  let rectDirty = true;
+  const markRectDirty = () => {
+    rectDirty = true;
+  };
+  const syncRect = () => {
+    const r = canvas.getBoundingClientRect();
+    rectLeft = r.left;
+    rectTop = r.top;
+    rectDirty = false;
+  };
+  window.addEventListener("scroll", markRectDirty, { passive: true, capture: true });
+  window.addEventListener("resize", markRectDirty, { passive: true });
+
   const step = (dt: number) => {
     // Springs.
-    const damp = Math.exp(-dt * 7);
-    const tp = target.pos;
-    for (let i = 0; i < count; i++) {
-      const k = stiff[i] * dt;
-      for (let j = i * 3, end = j + 3; j < end; j++) {
-        const v = (vel[j] + (tp[j] - pos[j]) * k) * damp;
-        vel[j] = v;
-        pos[j] += v * dt;
+    if (!settled) {
+      const damp = Math.exp(-dt * 7);
+      const tp = target.pos;
+      let maxDeltaSq = 0;
+      let maxVelSq = 0;
+      for (let i = 0; i < count; i++) {
+        const k = stiff[i] * dt;
+        const base = i * 3;
+        const vx = (vel[base] + (tp[base] - pos[base]) * k) * damp;
+        const vy = (vel[base + 1] + (tp[base + 1] - pos[base + 1]) * k) * damp;
+        const vz = (vel[base + 2] + (tp[base + 2] - pos[base + 2]) * k) * damp;
+        vel[base] = vx;
+        vel[base + 1] = vy;
+        vel[base + 2] = vz;
+        const nx = pos[base] + vx * dt;
+        const ny = pos[base + 1] + vy * dt;
+        const nz = pos[base + 2] + vz * dt;
+        pos[base] = nx;
+        pos[base + 1] = ny;
+        pos[base + 2] = nz;
+        const dx = tp[base] - nx;
+        const dy = tp[base + 1] - ny;
+        const dz = tp[base + 2] - nz;
+        const dSq = dx * dx + dy * dy + dz * dz;
+        if (dSq > maxDeltaSq) maxDeltaSq = dSq;
+        const vSq = vx * vx + vy * vy + vz * vz;
+        if (vSq > maxVelSq) maxVelSq = vSq;
+      }
+      posDirty = true;
+      if (maxDeltaSq < 1e-6 && maxVelSq < 1e-6) {
+        pos.set(tp);
+        vel.fill(0);
+        settled = true;
       }
     }
 
@@ -1422,11 +1472,11 @@ function createFigure(canvas: HTMLCanvasElement, { reduced, pointer, level, rig,
     loud += (heard - loud) * Math.min(1, dt * (heard > loud ? 20 : 6));
 
     // The pointer, converted from viewport pixels to shape units around the
-    // figure's centre. Read the rect every frame: the page can scroll.
+    // figure's centre. Use the cached rect and only re-measure after scroll/resize.
     const { x, y, on } = pointer.current;
-    const rect = canvas.getBoundingClientRect();
-    const ux = (x - rect.left - frame.cx) / frame.unit;
-    const uy = -(y - rect.top - frame.cy) / frame.unit;
+    if (on && rectDirty) syncRect();
+    const ux = (x - rectLeft - frame.cx) / frame.unit;
+    const uy = -(y - rectTop - frame.cy) / frame.unit;
     presence += ((on ? 1 : 0) - presence) * Math.min(1, dt * 5);
     if (on) {
       const quick = Math.min(1, dt * 12);
@@ -1509,8 +1559,11 @@ function createFigure(canvas: HTMLCanvasElement, { reduced, pointer, level, rig,
     gl.uniform3f(uPointer, pointerX, pointerY, presence);
     gl.uniform2f(uRipple, rippleAge, rippleStrength);
     patternUniforms.forEach((location, i) => gl.uniform1f(location, weights[i]));
-    gl.bindBuffer(gl.ARRAY_BUFFER, posBuffer);
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, pos);
+    if (posDirty) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, posBuffer);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, pos);
+      posDirty = false;
+    }
     gl.drawArrays(gl.POINTS, 0, count);
   };
 
@@ -1573,6 +1626,7 @@ function createFigure(canvas: HTMLCanvasElement, { reduced, pointer, level, rig,
         const kick = 0.5 + Math.random() * 1.1;
         for (let j = i * 3, end = j + 3; j < end; j++) vel[j] += tn[j] * kick;
       }
+      settled = false;
     },
 
     setFrame(width, height, cx, cy, unit) {
@@ -1585,6 +1639,7 @@ function createFigure(canvas: HTMLCanvasElement, { reduced, pointer, level, rig,
         gl.viewport(0, 0, w, h);
       }
       frame = { width, height, cx, cy, unit };
+      syncRect();
       // Resizing clears the canvas; without a loop, redraw by hand.
       if (reduced) draw();
     },
@@ -1592,6 +1647,14 @@ function createFigure(canvas: HTMLCanvasElement, { reduced, pointer, level, rig,
     destroy() {
       stop();
       watcher.disconnect();
+      window.removeEventListener("scroll", markRectDirty, true);
+      window.removeEventListener("resize", markRectDirty);
+      for (const buffer of buffers) {
+        if (buffer) gl.deleteBuffer(buffer);
+      }
+      gl.deleteProgram(program);
+      gl.deleteShader(vert);
+      gl.deleteShader(frag);
     },
   };
 }
@@ -1647,6 +1710,11 @@ export interface ParticleAgentProps {
    * out and the voice state plays a made-up voice instead.
    */
   level?: number;
+  /**
+   * Optional mutable/readable ref providing loudness 0..1 at 60fps without
+   * triggering React re-renders. Takes precedence over `level` when provided.
+   */
+  levelRef?: { readonly current: number };
   /** Turn the head toward the cursor while idle. Default true. */
   followCursor?: boolean;
   /**
@@ -1659,6 +1727,7 @@ export interface ParticleAgentProps {
 export function ParticleAgent({
   state = "idle",
   level,
+  levelRef,
   followCursor = true,
   className,
 }: ParticleAgentProps) {
@@ -1667,13 +1736,20 @@ export function ParticleAgent({
   const engine = useRef<FigureEngine | null>(null);
   const pointer = useRef<PointerState>({ x: 0, y: 0, on: false });
   const loudness = useRef(0);
+  const levelRefProp = useRef(levelRef);
+  levelRefProp.current = levelRef;
+  const levelSource = useRef<{ readonly current: number }>({
+    get current() {
+      return levelRefProp.current ? levelRefProp.current.current : loudness.current;
+    },
+  });
   const reduced = useReducedMotion();
 
   useEffect(() => {
     const el = canvas.current;
     const home = slot.current;
     if (!el || !home) return;
-    const figure = createFigure(el, { reduced, pointer, level: loudness });
+    const figure = createFigure(el, { reduced, pointer, level: levelSource.current });
     if (!figure) return;
     engine.current = figure;
 
@@ -1711,6 +1787,9 @@ export function ParticleAgent({
       loudness.current = 0;
       return;
     }
+    if (levelRef !== undefined) {
+      return;
+    }
     if (level !== undefined) {
       loudness.current = level;
       return;
@@ -1726,7 +1805,7 @@ export function ParticleAgent({
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [state, level]);
+  }, [state, level, levelRef]);
 
   // The head follows the cursor only at rest.
   const resting = followCursor && state === "idle";

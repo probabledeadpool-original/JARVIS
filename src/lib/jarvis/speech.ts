@@ -4,11 +4,13 @@ export interface SpeechRecognitionLike {
   continuous: boolean;
   interimResults: boolean;
   lang: string;
+  maxAlternatives?: number;
   onresult: ((event: SpeechRecognitionEventLike) => void) | null;
   onerror: ((event: { error: string }) => void) | null;
   onend: (() => void) | null;
   start: () => void;
   stop: () => void;
+  abort?: () => void;
 }
 
 interface SpeechRecognitionEventLike {
@@ -38,11 +40,83 @@ export function createSpeechRecognition(): SpeechRecognitionLike | null {
   if (typeof window === "undefined") return null;
   const Ctor = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!Ctor) return null;
-  const recognition = new Ctor();
-  recognition.continuous = false;
-  recognition.interimResults = true;
-  recognition.lang = "en-US";
-  return recognition;
+
+  const raw = new Ctor();
+  raw.continuous = false;
+  raw.interimResults = true;
+  raw.lang = "en-US";
+  raw.maxAlternatives = 1;
+
+  // Stop/abort-safe wrapper so rapid restarts or late cleanups never throw.
+  return {
+    get continuous() {
+      return raw.continuous;
+    },
+    set continuous(value: boolean) {
+      raw.continuous = value;
+    },
+    get interimResults() {
+      return raw.interimResults;
+    },
+    set interimResults(value: boolean) {
+      raw.interimResults = value;
+    },
+    get lang() {
+      return raw.lang;
+    },
+    set lang(value: string) {
+      raw.lang = value;
+    },
+    get maxAlternatives() {
+      return raw.maxAlternatives;
+    },
+    set maxAlternatives(value: number | undefined) {
+      raw.maxAlternatives = value;
+    },
+    get onresult() {
+      return raw.onresult;
+    },
+    set onresult(handler: SpeechRecognitionLike["onresult"]) {
+      raw.onresult = handler;
+    },
+    get onerror() {
+      return raw.onerror;
+    },
+    set onerror(handler: SpeechRecognitionLike["onerror"]) {
+      raw.onerror = handler;
+    },
+    get onend() {
+      return raw.onend;
+    },
+    set onend(handler: SpeechRecognitionLike["onend"]) {
+      raw.onend = handler;
+    },
+    start() {
+      try {
+        raw.start();
+      } catch {
+        // Ignore InvalidStateError if already started
+      }
+    },
+    stop() {
+      try {
+        raw.stop();
+      } catch {
+        // Ignore if already stopped
+      }
+    },
+    abort() {
+      try {
+        if (typeof raw.abort === "function") {
+          raw.abort();
+        } else {
+          raw.stop();
+        }
+      } catch {
+        // Ignore if already stopped/aborted
+      }
+    },
+  };
 }
 
 /**
@@ -64,13 +138,46 @@ export async function startMicLevelMonitor(
   let rafId = 0;
   let stopped = false;
 
+  const release = () => {
+    stopped = true;
+    cancelAnimationFrame(rafId);
+    rafId = 0;
+    onLevel(0);
+    if (stream) {
+      stream.getTracks().forEach((track) => track.stop());
+      stream = null;
+    }
+    if (audioCtx) {
+      const ctx = audioCtx;
+      audioCtx = null;
+      ctx.close().catch(() => {});
+    }
+  };
+
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const acquired = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+    });
+
+    if (stopped) {
+      acquired.getTracks().forEach((track) => track.stop());
+      return release;
+    }
+
+    stream = acquired;
     const AudioContextCtor =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext })
         .webkitAudioContext;
     audioCtx = new AudioContextCtor();
+    if (audioCtx.state === "suspended") {
+      audioCtx.resume().catch(() => {});
+    }
+
     const source = audioCtx.createMediaStreamSource(stream);
     const analyser = audioCtx.createAnalyser();
     analyser.fftSize = 256;
@@ -97,31 +204,71 @@ export async function startMicLevelMonitor(
     // Mic permission denied or unavailable; silently skip audio meter
   }
 
-  return () => {
-    stopped = true;
-    cancelAnimationFrame(rafId);
-    onLevel(0);
-    stream?.getTracks().forEach((track) => track.stop());
-    audioCtx?.close().catch(() => {});
-  };
+  return release;
 }
 
-function pickPreferredVoice(voices: SpeechSynthesisVoice[]): SpeechSynthesisVoice | null {
+const PREFERRED_VOICE_NAMES = [
+  "Google UK English Male",
+  "Google US English",
+  "Microsoft Aria",
+  "Microsoft Guy",
+  "Daniel",
+  "Samantha",
+  "Alex",
+];
+
+let cachedVoice: SpeechSynthesisVoice | null = null;
+let voicesListenerAttached = false;
+let activeSpeakToken = 0;
+let pendingSpeakTimer: ReturnType<typeof setTimeout> | null = null;
+
+function pickPreferredVoice(
+  voices: SpeechSynthesisVoice[]
+): SpeechSynthesisVoice | null {
   if (!voices.length) return null;
-  const preferredNames = [
-    "Google UK English Male",
-    "Google US English",
-    "Microsoft Aria",
-    "Microsoft Guy",
-    "Daniel",
-    "Samantha",
-    "Alex",
-  ];
-  for (const name of preferredNames) {
+  for (const name of PREFERRED_VOICE_NAMES) {
     const found = voices.find((v) => v.name.includes(name));
     if (found) return found;
   }
   return voices.find((v) => v.lang.startsWith("en")) ?? voices[0];
+}
+
+function refreshCachedVoice() {
+  if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+  const voices = window.speechSynthesis.getVoices();
+  if (voices.length) {
+    cachedVoice = pickPreferredVoice(voices);
+  }
+}
+
+/**
+ * Pre-warms and caches the preferred SpeechSynthesis voice so speakText()
+ * avoids cold getVoices() lookups on every utterance.
+ */
+export function warmUpVoices(): SpeechSynthesisVoice | null {
+  if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+    return null;
+  }
+  if (!voicesListenerAttached) {
+    voicesListenerAttached = true;
+    try {
+      window.speechSynthesis.addEventListener(
+        "voiceschanged",
+        refreshCachedVoice
+      );
+    } catch {
+      // Fallback for older implementations without addEventListener
+    }
+  }
+  refreshCachedVoice();
+  return cachedVoice;
+}
+
+function clearPendingSpeakTimer() {
+  if (pendingSpeakTimer !== null) {
+    clearTimeout(pendingSpeakTimer);
+    pendingSpeakTimer = null;
+  }
 }
 
 export interface SpeakOptions {
@@ -135,43 +282,79 @@ export interface SpeakOptions {
  * Speaks text via Web Speech API SpeechSynthesis and drives a realistic
  * audioLevel envelope so the ParticleAgent animates in sync with speech.
  */
-export function speakText({ text, onStart, onLevel, onEnd }: SpeakOptions): () => void {
+export function speakText({
+  text,
+  onStart,
+  onLevel,
+  onEnd,
+}: SpeakOptions): () => void {
   if (typeof window === "undefined" || !("speechSynthesis" in window)) {
     onEnd?.();
     return () => {};
   }
 
-  window.speechSynthesis.cancel();
+  const synth = window.speechSynthesis;
+  const token = ++activeSpeakToken;
+  clearPendingSpeakTimer();
+
+  const needsCancel = synth.speaking || synth.pending;
+  if (needsCancel) {
+    synth.cancel();
+  }
 
   const utterance = new SpeechSynthesisUtterance(text);
-  const voices = window.speechSynthesis.getVoices();
-  const voice = pickPreferredVoice(voices);
+  const voice = cachedVoice ?? warmUpVoices();
   if (voice) utterance.voice = voice;
-  utterance.rate = 1.02;
-  utterance.pitch = 0.96;
+  utterance.rate = 1.06;
+  utterance.pitch = 0.98;
 
-  let timer: ReturnType<typeof setInterval> | null = null;
+  let meterTimer: ReturnType<typeof setInterval> | null = null;
+  let fallbackStartTimer: ReturnType<typeof setTimeout> | null = null;
+  let started = false;
   let finished = false;
   let t = 0;
 
-  const stopMeter = () => {
-    if (timer) {
-      clearInterval(timer);
-      timer = null;
+  const stopTimers = () => {
+    if (fallbackStartTimer !== null) {
+      clearTimeout(fallbackStartTimer);
+      fallbackStartTimer = null;
     }
-    onLevel?.(0);
+    if (meterTimer !== null) {
+      clearInterval(meterTimer);
+      meterTimer = null;
+    }
   };
 
   const cleanup = () => {
     if (finished) return;
     finished = true;
-    stopMeter();
+    stopTimers();
+    if (token === activeSpeakToken) {
+      clearPendingSpeakTimer();
+    }
+    onLevel?.(0);
     onEnd?.();
   };
 
-  utterance.onstart = () => {
+  const startMeter = () => {
+    if (finished || started || token !== activeSpeakToken) return;
+    started = true;
+    if (fallbackStartTimer !== null) {
+      clearTimeout(fallbackStartTimer);
+      fallbackStartTimer = null;
+    }
     onStart?.();
-    timer = setInterval(() => {
+    // Emit immediately so the visual pulse responds with zero interval delay
+    const initialEnvelope =
+      0.28 +
+      Math.abs(Math.sin(t * 2.1)) * 0.42 +
+      Math.abs(Math.sin(t * 5.7)) * 0.24;
+    onLevel?.(Math.min(1, initialEnvelope));
+    meterTimer = setInterval(() => {
+      if (finished || token !== activeSpeakToken) {
+        stopTimers();
+        return;
+      }
       t += 0.16;
       // Smooth speech-like cadence envelope
       const envelope =
@@ -182,19 +365,48 @@ export function speakText({ text, onStart, onLevel, onEnd }: SpeakOptions): () =
     }, 55);
   };
 
+  utterance.onstart = startMeter;
   utterance.onend = cleanup;
   utterance.onerror = cleanup;
 
-  window.speechSynthesis.speak(utterance);
+  const doSpeak = () => {
+    pendingSpeakTimer = null;
+    if (finished || token !== activeSpeakToken) return;
+    synth.speak(utterance);
+    // Fallback in case onstart fires late or is skipped by the browser
+    fallbackStartTimer = setTimeout(() => {
+      if (!finished && !started && token === activeSpeakToken) {
+        startMeter();
+      }
+    }, 180);
+  };
+
+  if (needsCancel) {
+    // Avoid Chromium/Edge cancel()+speak() stall/drop by deferring briefly
+    pendingSpeakTimer = setTimeout(doSpeak, 15);
+  } else {
+    doSpeak();
+  }
 
   return () => {
-    window.speechSynthesis.cancel();
+    if (token === activeSpeakToken) {
+      activeSpeakToken++;
+      clearPendingSpeakTimer();
+      if (synth.speaking || synth.pending) {
+        synth.cancel();
+      }
+    }
     cleanup();
   };
 }
 
 export function stopSpeaking() {
+  activeSpeakToken++;
+  clearPendingSpeakTimer();
   if (typeof window !== "undefined" && "speechSynthesis" in window) {
-    window.speechSynthesis.cancel();
+    const synth = window.speechSynthesis;
+    if (synth.speaking || synth.pending) {
+      synth.cancel();
+    }
   }
 }

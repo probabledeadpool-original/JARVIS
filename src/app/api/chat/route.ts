@@ -13,18 +13,27 @@ interface ChatRequestBody {
   history?: { role: "user" | "assistant"; content: string }[];
 }
 
+const BASE_SYSTEM_PROMPT =
+  "You are JARVIS, a calm, sharp, concise voice-first AI assistant. Keep replies natural for text-to-speech (1 to 3 crisp sentences unless the user asks for detail). Avoid markdown clutter like tables or excessive asterisks.";
+
+const GREETING_RE = /^(hi|hello|hey|yo|good (morning|afternoon|evening))\b/;
+const IDENTITY_RE = /\b(who are you|what are you|your name)\b/;
+const THANKS_RE = /\b(thank you|thanks|appreciate)\b/;
+const CAPABILITIES_RE = /\b(what can you do|help|capabilities|features)\b/;
+const MULTI_SPACE_RE = /\s{2,}|\r|\n|\t/;
+const TRAILING_WORD_RE = /\s+\S*$/;
+
 function buildSystemPrompt(sources: SearchContextItem[]): string {
-  const base =
-    "You are JARVIS, a calm, sharp, concise voice-first AI assistant. Keep replies natural for text-to-speech (1 to 3 crisp sentences unless the user asks for detail). Avoid markdown clutter like tables or excessive asterisks.";
+  if (!sources.length) return BASE_SYSTEM_PROMPT;
 
-  if (!sources.length) return base;
+  const limit = Math.min(sources.length, 4);
+  let formatted = "";
+  for (let i = 0; i < limit; i++) {
+    const s = sources[i];
+    formatted += `${i > 0 ? "\n" : ""}[${i + 1}] ${s.title} (${s.source}): ${s.snippet}`;
+  }
 
-  const formatted = sources
-    .slice(0, 4)
-    .map((s, i) => `[${i + 1}] ${s.title} (${s.source}): ${s.snippet}`)
-    .join("\n");
-
-  return `${base}\n\nRelevant live web search results:\n${formatted}`;
+  return `${BASE_SYSTEM_PROMPT}\n\nRelevant live web search results:\n${formatted}`;
 }
 
 async function callGemini(
@@ -49,14 +58,15 @@ async function callGemini(
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: AbortSignal.timeout(6000),
         body: JSON.stringify({
           system_instruction: {
             parts: [{ text: buildSystemPrompt(sources) }],
           },
           contents,
           generationConfig: {
-            maxOutputTokens: 280,
-            temperature: 0.65,
+            maxOutputTokens: 200,
+            temperature: 0.6,
           },
         }),
       }
@@ -86,6 +96,7 @@ async function callOpenAI(
         "Content-Type": "application/json",
         Authorization: `Bearer ${key}`,
       },
+      signal: AbortSignal.timeout(6000),
       body: JSON.stringify({
         model: "gpt-4o-mini",
         messages: [
@@ -93,8 +104,8 @@ async function callOpenAI(
           ...history.slice(-6),
           { role: "user", content: message },
         ],
-        max_tokens: 280,
-        temperature: 0.65,
+        max_tokens: 200,
+        temperature: 0.6,
       }),
     });
 
@@ -113,28 +124,31 @@ function synthesizeLocalReply(
 ): string {
   const lower = message.toLowerCase().trim();
 
-  if (/^(hi|hello|hey|yo|good (morning|afternoon|evening))\b/.test(lower)) {
+  if (GREETING_RE.test(lower)) {
     return "Hello. JARVIS is online and listening. Ask me anything, or tell me to search the web.";
   }
 
-  if (/\b(who are you|what are you|your name)\b/.test(lower)) {
+  if (IDENTITY_RE.test(lower)) {
     return "I am JARVIS, your voice-first particle agent. Right now I can listen, react in real time, search the web, speak back, and grow with new skill modules.";
   }
 
-  if (/\b(thank you|thanks|appreciate)\b/.test(lower)) {
+  if (THANKS_RE.test(lower)) {
     return "Always happy to help. Just say the word when you need something else.";
   }
 
-  if (/\b(what can you do|help|capabilities|features)\b/.test(lower)) {
+  if (CAPABILITIES_RE.test(lower)) {
     return "I can listen via your microphone, react to your voice with the particle mascot, run live web searches, tell the time, switch visual states, and speak replies aloud. You can also drop in new skill modules or add an LLM API key anytime.";
   }
 
   if (sources.length > 0) {
     const top = sources[0];
-    const cleanSnippet = top.snippet.replace(/\s+/g, " ").trim();
+    const trimmed = top.snippet.trim();
+    const cleanSnippet = MULTI_SPACE_RE.test(trimmed)
+      ? trimmed.replace(/\s+/g, " ")
+      : trimmed;
     const shortSnippet =
       cleanSnippet.length > 220
-        ? cleanSnippet.slice(0, 217).replace(/\s+\S*$/, "") + "..."
+        ? cleanSnippet.slice(0, 217).replace(TRAILING_WORD_RE, "") + "..."
         : cleanSnippet;
 
     if (sources.length > 1) {
@@ -146,6 +160,10 @@ function synthesizeLocalReply(
   }
 
   return `I heard "${message}". I could not find a direct web result for that right now, so try asking with "search for..." or connect a Gemini or OpenAI key in .env.local for full open-ended reasoning.`;
+}
+
+export async function GET() {
+  return NextResponse.json({ ok: true });
 }
 
 export async function POST(request: NextRequest) {

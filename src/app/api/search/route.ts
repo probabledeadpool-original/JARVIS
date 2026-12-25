@@ -7,6 +7,44 @@ export interface SearchResultItem {
   source: string;
 }
 
+interface SearchResponsePayload {
+  query: string;
+  results: SearchResultItem[];
+  provider: string;
+}
+
+const CACHE_TTL_MS = 5 * 60 * 1000;
+const MAX_CACHE_ENTRIES = 100;
+const CACHE_HEADERS = { "Cache-Control": "private, max-age=120" };
+
+const searchCache = new Map<
+  string,
+  { data: SearchResponsePayload; expiresAt: number }
+>();
+
+function getCached(key: string): SearchResponsePayload | null {
+  const entry = searchCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    searchCache.delete(key);
+    return null;
+  }
+  // Refresh insertion order for lightweight LRU eviction
+  searchCache.delete(key);
+  searchCache.set(key, entry);
+  return entry.data;
+}
+
+function setCached(key: string, data: SearchResponsePayload): void {
+  if (searchCache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = searchCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      searchCache.delete(oldestKey);
+    }
+  }
+  searchCache.set(key, { data, expiresAt: Date.now() + CACHE_TTL_MS });
+}
+
 function stripHtml(text: string): string {
   return text
     .replace(/<[^>]*>/g, "")
@@ -27,6 +65,7 @@ async function searchDuckDuckGo(query: string): Promise<SearchResultItem[]> {
     )}&format=json&no_html=1&skip_disambig=1`;
     const res = await fetch(url, {
       headers: { "User-Agent": "JARVIS-Assistant/1.0" },
+      signal: AbortSignal.timeout(2200),
       next: { revalidate: 300 },
     });
     if (!res.ok) return [];
@@ -82,6 +121,7 @@ async function searchWikipedia(query: string): Promise<SearchResultItem[]> {
     )}&format=json&srlimit=4&origin=*`;
     const res = await fetch(url, {
       headers: { "User-Agent": "JARVIS-Assistant/1.0" },
+      signal: AbortSignal.timeout(2200),
       next: { revalidate: 300 },
     });
     if (!res.ok) return [];
@@ -111,6 +151,7 @@ async function searchTavily(query: string): Promise<SearchResultItem[] | null> {
     const res = await fetch("https://api.tavily.com/search", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      signal: AbortSignal.timeout(3500),
       body: JSON.stringify({
         api_key: apiKey,
         query,
@@ -148,6 +189,7 @@ async function searchBrave(query: string): Promise<SearchResultItem[] | null> {
         Accept: "application/json",
         "X-Subscription-Token": apiKey,
       },
+      signal: AbortSignal.timeout(3500),
     });
     if (!res.ok) return null;
     const data = await res.json();
@@ -170,21 +212,45 @@ async function searchBrave(query: string): Promise<SearchResultItem[] | null> {
 export async function GET(request: NextRequest) {
   const query = request.nextUrl.searchParams.get("q")?.trim() || "";
   if (!query) {
-    return NextResponse.json({ results: [], query: "" });
+    return NextResponse.json(
+      { results: [], query: "" },
+      { headers: CACHE_HEADERS }
+    );
+  }
+
+  const cacheKey = query.toLowerCase();
+  const cached = getCached(cacheKey);
+  if (cached) {
+    return NextResponse.json(
+      { ...cached, query },
+      { headers: CACHE_HEADERS }
+    );
   }
 
   // Upgrade path: if API keys are configured in .env.local, use them first
   const tavily = await searchTavily(query);
   if (tavily && tavily.length > 0) {
-    return NextResponse.json({ query, results: tavily, provider: "tavily" });
+    const payload: SearchResponsePayload = {
+      query,
+      results: tavily,
+      provider: "tavily",
+    };
+    setCached(cacheKey, payload);
+    return NextResponse.json(payload, { headers: CACHE_HEADERS });
   }
 
   const brave = await searchBrave(query);
   if (brave && brave.length > 0) {
-    return NextResponse.json({ query, results: brave, provider: "brave" });
+    const payload: SearchResponsePayload = {
+      query,
+      results: brave,
+      provider: "brave",
+    };
+    setCached(cacheKey, payload);
+    return NextResponse.json(payload, { headers: CACHE_HEADERS });
   }
 
-  // Zero-key built-in web search: DuckDuckGo + Wikipedia in parallel
+  // Zero-key built-in web search: DuckDuckGo + Wikipedia in parallel with tight timeouts
   const [ddg, wiki] = await Promise.all([
     searchDuckDuckGo(query),
     searchWikipedia(query),
@@ -201,9 +267,14 @@ export async function GET(request: NextRequest) {
     if (combined.length >= 6) break;
   }
 
-  return NextResponse.json({
+  const payload: SearchResponsePayload = {
     query,
     results: combined,
     provider: "duckduckgo+wikipedia",
-  });
+  };
+  if (combined.length > 0) {
+    setCached(cacheKey, payload);
+  }
+
+  return NextResponse.json(payload, { headers: CACHE_HEADERS });
 }

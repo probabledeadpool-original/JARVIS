@@ -5,7 +5,6 @@ import {
   ArrowUp,
   Blocks,
   ExternalLink,
-  Globe,
   MessageSquareText,
   Mic,
   MicOff,
@@ -31,6 +30,7 @@ import {
   speakText,
   startMicLevelMonitor,
   stopSpeaking,
+  warmUpVoices,
   type SpeechRecognitionLike,
 } from "@/lib/jarvis/speech";
 import type { JarvisMessage, SearchResult } from "@/lib/jarvis/types";
@@ -55,7 +55,6 @@ function formatTime() {
 
 export function JarvisShell() {
   const [state, setState] = useState<ParticleAgentState>("idle");
-  const [audioLevel, setAudioLevel] = useState(0);
   const [input, setInput] = useState("");
   const [interimText, setInterimText] = useState("");
   const [isListening, setIsListening] = useState(false);
@@ -63,18 +62,43 @@ export function JarvisShell() {
   const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [messages, setMessages] = useState<JarvisMessage[]>([]);
-  const [liveStatus, setLiveStatus] = useState<string>("");
   const [drawerOpen, setDrawerOpen] = useState<"transcript" | "modules" | null>(
     null
   );
   const [showStateBar, setShowStateBar] = useState(false);
   const [providerBadge, setProviderBadge] = useState<string>("ready");
 
+  // Audio level stored in a ref to avoid 60fps React re-renders while listening/speaking
+  const audioLevelRef = useRef(0);
+  const micHaloRef = useRef<HTMLSpanElement | null>(null);
+  const messagesRef = useRef<JarvisMessage[]>([]);
+  const abortControllerRef = useRef<AbortController | null>(null);
+
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const stopMicMonitorRef = useRef<(() => void) | null>(null);
   const stopSpeakRef = useRef<(() => void) | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const micSessionRef = useRef(0);
+
+  const updateAudioLevel = useCallback((lvl: number) => {
+    audioLevelRef.current = lvl;
+    const halo = micHaloRef.current;
+    if (halo) {
+      halo.style.transform = `scale(${1 + lvl * 0.55})`;
+      halo.style.opacity = `${0.16 + lvl * 0.35}`;
+    }
+  }, []);
+
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
+
+  // Pre-warm voices and API route so first prompt & voice reply are instantaneous
+  useEffect(() => {
+    warmUpVoices();
+    fetch("/api/chat", { method: "GET" }).catch(() => {});
+  }, []);
 
   const speechSupported =
     typeof window !== "undefined" ? isSpeechRecognitionSupported() : true;
@@ -86,9 +110,10 @@ export function JarvisShell() {
     }
   }, [messages, drawerOpen]);
 
-  // Clean up audio/speech listeners on unmount
+  // Clean up audio/speech listeners and any in-flight requests on unmount
   useEffect(() => {
     return () => {
+      abortControllerRef.current?.abort();
       recognitionRef.current?.stop();
       stopMicMonitorRef.current?.();
       stopSpeakRef.current?.();
@@ -98,7 +123,9 @@ export function JarvisShell() {
 
   const searchWeb = useCallback(async (query: string): Promise<SearchResult[]> => {
     try {
-      const res = await fetch(`/api/search?q=${encodeURIComponent(query)}`);
+      const res = await fetch(`/api/search?q=${encodeURIComponent(query)}`, {
+        signal: abortControllerRef.current?.signal,
+      });
       if (!res.ok) return [];
       const data = await res.json();
       return Array.isArray(data.results) ? data.results : [];
@@ -109,7 +136,6 @@ export function JarvisShell() {
 
   const clearMessages = useCallback(() => {
     setMessages([]);
-    setLiveStatus("");
   }, []);
 
   const deliverReply = useCallback(
@@ -131,7 +157,6 @@ export function JarvisShell() {
         skillId: opts?.skillId,
       };
       setMessages((prev) => [...prev, assistantMsg]);
-      setLiveStatus(text);
 
       if (!voiceEnabled) {
         setState(opts?.endState ?? "idle");
@@ -148,33 +173,41 @@ export function JarvisShell() {
           setIsSpeaking(true);
           setState("speaking");
         },
-        onLevel: (lvl) => setAudioLevel(lvl),
+        onLevel: updateAudioLevel,
         onEnd: () => {
           setIsSpeaking(false);
-          setAudioLevel(0);
+          updateAudioLevel(0);
           setState((current) =>
             current === "speaking" ? opts?.endState ?? "idle" : current
           );
         },
       });
     },
-    [voiceEnabled]
+    [voiceEnabled, updateAudioLevel]
   );
 
   const handleSubmit = useCallback(
     async (rawText: string) => {
       const text = rawText.trim();
-      if (!text || isBusy) return;
+      if (!text) return;
+
+      // Cancel any previous in-flight prompt immediately so new prompts never queue behind old ones
+      abortControllerRef.current?.abort();
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
 
       // Stop any ongoing speech/listening first
       if (isListening) {
+        micSessionRef.current += 1;
         recognitionRef.current?.stop();
         stopMicMonitorRef.current?.();
+        stopMicMonitorRef.current = null;
         setIsListening(false);
       }
       stopSpeakRef.current?.();
       stopSpeaking();
       setIsSpeaking(false);
+      updateAudioLevel(0);
       setInput("");
       setInterimText("");
       setIsBusy(true);
@@ -194,7 +227,6 @@ export function JarvisShell() {
           if (!skill.enabled || !skill.match(text)) continue;
 
           if (skill.id === "web_search") {
-            setLiveStatus("Searching the web...");
             setState("research");
           } else {
             setState("thinking");
@@ -222,7 +254,6 @@ export function JarvisShell() {
                 },
               ]);
               setState("idle");
-              setLiveStatus(result.reply);
             } else {
               deliverReply(result.reply, {
                 sources: result.sources,
@@ -238,13 +269,8 @@ export function JarvisShell() {
 
         // 2. Ask /api/chat (LLM if configured, otherwise smart local synthesizer + web search)
         setState(collectedSources.length ? "analyse" : "thinking");
-        setLiveStatus(
-          collectedSources.length
-            ? `Reviewing ${collectedSources.length} sources...`
-            : "Thinking..."
-        );
 
-        const history = messages.slice(-6).map((m) => ({
+        const history = messagesRef.current.slice(-6).map((m) => ({
           role: m.role === "assistant" ? ("assistant" as const) : ("user" as const),
           content: m.content,
         }));
@@ -252,6 +278,7 @@ export function JarvisShell() {
         const res = await fetch("/api/chat", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
+          signal: controller.signal,
           body: JSON.stringify({
             message: text,
             sources: collectedSources,
@@ -259,11 +286,13 @@ export function JarvisShell() {
           }),
         });
 
+        if (controller.signal.aborted) return;
         if (!res.ok) {
           throw new Error("Chat request failed");
         }
 
         const data = await res.json();
+        if (controller.signal.aborted) return;
         if (data.provider) setProviderBadge(data.provider);
 
         deliverReply(
@@ -273,11 +302,11 @@ export function JarvisShell() {
             endState: "idle",
           }
         );
-      } catch {
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") return;
         setState("error");
         const errText =
           "I ran into an issue reaching my core service. Please try again.";
-        setLiveStatus(errText);
         setMessages((prev) => [
           ...prev,
           {
@@ -289,35 +318,35 @@ export function JarvisShell() {
           },
         ]);
       } finally {
-        setIsBusy(false);
+        if (abortControllerRef.current === controller) {
+          setIsBusy(false);
+        }
       }
     },
-    [isBusy, isListening, messages, clearMessages, searchWeb, deliverReply]
+    [isListening, clearMessages, searchWeb, deliverReply, updateAudioLevel]
   );
 
   const stopListening = useCallback(() => {
+    micSessionRef.current += 1;
     recognitionRef.current?.stop();
     recognitionRef.current = null;
     stopMicMonitorRef.current?.();
     stopMicMonitorRef.current = null;
     setIsListening(false);
-    setAudioLevel(0);
+    updateAudioLevel(0);
     setInterimText("");
     setState((curr) =>
       curr === "listening" || curr === "voice" ? "idle" : curr
     );
-  }, []);
+  }, [updateAudioLevel]);
 
-  const toggleListening = useCallback(async () => {
+  const toggleListening = useCallback(() => {
     if (isListening) {
       stopListening();
       return;
     }
 
     if (!isSpeechRecognitionSupported()) {
-      setLiveStatus(
-        "Voice recognition isn't supported in this browser. Try Chrome or Edge, or type below."
-      );
       setState("error");
       setTimeout(() => setState("idle"), 2400);
       return;
@@ -327,19 +356,41 @@ export function JarvisShell() {
     stopSpeakRef.current?.();
     stopSpeaking();
     setIsSpeaking(false);
+    updateAudioLevel(0);
 
     const recognition = createSpeechRecognition();
     if (!recognition) return;
 
+    const sessionId = ++micSessionRef.current;
     recognitionRef.current = recognition;
     setIsListening(true);
     setState("voice");
-    setLiveStatus("Listening...");
     setInterimText("");
 
     let finalTranscript = "";
+    let latestTranscript = "";
+    let submitted = false;
+
+    const finalize = (text: string) => {
+      if (submitted) return;
+      submitted = true;
+      stopMicMonitorRef.current?.();
+      stopMicMonitorRef.current = null;
+      setIsListening(false);
+      updateAudioLevel(0);
+      setInterimText("");
+      const cleaned = text.trim();
+      if (cleaned) {
+        void handleSubmit(cleaned);
+      } else {
+        setState((curr) =>
+          curr === "listening" || curr === "voice" ? "idle" : curr
+        );
+      }
+    };
 
     recognition.onresult = (event) => {
+      if (sessionId !== micSessionRef.current) return;
       let interim = "";
       for (let i = event.resultIndex; i < event.results.length; i++) {
         const result = event.results[i];
@@ -350,44 +401,48 @@ export function JarvisShell() {
           interim += transcript;
         }
       }
-      setInterimText((finalTranscript + interim).trim());
+      latestTranscript = (finalTranscript + interim).trim();
+      setInterimText(latestTranscript);
+      // Fast endpointing: as soon as the browser marks a result final, submit immediately
+      if (finalTranscript.trim()) {
+        recognition.stop();
+        finalize(finalTranscript);
+      }
     };
 
     recognition.onerror = (event) => {
+      if (sessionId !== micSessionRef.current) return;
       if (event.error !== "no-speech" && event.error !== "aborted") {
-        setLiveStatus(`Mic issue: ${event.error}. You can also type below.`);
         setState("error");
       }
     };
 
     recognition.onend = () => {
-      stopMicMonitorRef.current?.();
-      stopMicMonitorRef.current = null;
-      setIsListening(false);
-      setAudioLevel(0);
-
-      const captured = finalTranscript.trim();
-      setInterimText("");
-      if (captured) {
-        void handleSubmit(captured);
-      } else {
-        setState((curr) =>
-      curr === "listening" || curr === "voice" ? "idle" : curr
-    );
-      }
+      if (sessionId !== micSessionRef.current) return;
+      finalize(finalTranscript || latestTranscript);
     };
 
-    // Start live mic audio meter for particle reactivity
-    stopMicMonitorRef.current = await startMicLevelMonitor((lvl) => {
-      setAudioLevel(lvl);
-    });
-
+    // Start speech recognition IMMEDIATELY (non-blocking!) so listening begins with zero delay
     try {
       recognition.start();
     } catch {
       stopListening();
+      return;
     }
-  }, [isListening, stopListening, handleSubmit]);
+
+    // Start mic audio level meter in the background (never blocks recognition.start())
+    void startMicLevelMonitor((lvl) => {
+      if (sessionId === micSessionRef.current) {
+        updateAudioLevel(lvl);
+      }
+    }).then((cleanup) => {
+      if (sessionId === micSessionRef.current) {
+        stopMicMonitorRef.current = cleanup;
+      } else {
+        cleanup();
+      }
+    });
+  }, [isListening, stopListening, handleSubmit, updateAudioLevel]);
 
   // Global Spacebar shortcut to push-to-talk (when not typing in an input)
   useEffect(() => {
@@ -423,35 +478,44 @@ export function JarvisShell() {
     PARTICLE_AGENT_STATES.find((s) => s.id === state) ??
     PARTICLE_AGENT_STATES[0];
 
-  const latestSources =
-    [...messages].reverse().find((m) => m.sources && m.sources.length > 0)
-      ?.sources ?? [];
+  const isActiveGlow =
+    state === "voice" ||
+    state === "listening" ||
+    state === "speaking" ||
+    state === "research" ||
+    state === "thinking" ||
+    state === "analyse";
 
   return (
     <main className="relative flex h-[100dvh] w-screen flex-col overflow-hidden bg-black text-zinc-100">
+      {/* Screen-reader only status updates so the canvas stays 100% pure */}
+      <span className="sr-only" aria-live="polite">
+        {interimText || `JARVIS state: ${activeStateInfo.label}`}
+      </span>
+
       {/* Full-screen WebGL Particle Agent mascot */}
       <ParticleAgent
         state={state}
-        level={state === "voice" && isListening ? audioLevel : undefined}
+        levelRef={state === "voice" && isListening ? audioLevelRef : undefined}
         className="fixed inset-0 z-0 h-[100dvh] w-screen"
       />
 
       {/* Top minimal HUD */}
-      <header className="pointer-events-none relative z-20 flex items-center justify-between px-5 py-4 sm:px-8 sm:py-5">
-        <div className="pointer-events-auto flex items-center gap-3">
-          <div className="flex items-center gap-2 rounded-full border border-white/10 bg-white/[0.04] px-3.5 py-1.5 backdrop-blur-md">
+      <header className="pointer-events-none relative z-20 flex items-center justify-between px-5 py-4 sm:px-8 sm:py-6">
+        <div className="pointer-events-auto flex items-center gap-2.5">
+          <div className="flex items-center gap-2.5 rounded-full border border-white/[0.08] bg-zinc-950/40 px-3.5 py-1.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.08)] backdrop-blur-xl">
             <span
-              className={`h-1.5 w-1.5 rounded-full transition-colors ${
+              className={`h-1.5 w-1.5 rounded-full transition-all duration-500 ${
                 state === "error"
-                  ? "bg-rose-400 shadow-[0_0_8px_rgba(251,113,133,0.9)]"
+                  ? "bg-rose-400 shadow-[0_0_10px_rgba(251,113,133,0.95)]"
                   : state === "asleep"
-                    ? "bg-zinc-600"
-                    : state === "listening" || state === "speaking" || state === "research"
-                      ? "bg-white shadow-[0_0_10px_rgba(255,255,255,0.95)]"
-                      : "bg-zinc-300"
+                    ? "bg-zinc-700"
+                    : isActiveGlow
+                      ? "animate-pulse bg-white shadow-[0_0_12px_rgba(255,255,255,0.95)]"
+                      : "bg-zinc-400"
               }`}
             />
-            <span className="font-mono text-xs font-medium tracking-[0.22em] text-white">
+            <span className="font-mono text-[11px] font-medium tracking-[0.26em] text-white/95">
               JARVIS
             </span>
           </div>
@@ -460,14 +524,18 @@ export function JarvisShell() {
             type="button"
             onClick={() => setShowStateBar((v) => !v)}
             title="Toggle particle state controls"
-            className="hidden items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.03] px-3 py-1.5 text-xs text-zinc-400 backdrop-blur-md transition-colors hover:border-white/20 hover:text-white sm:flex"
+            className={`hidden items-center gap-1.5 rounded-full border px-3 py-1.5 text-[11px] tracking-wide backdrop-blur-xl transition-all sm:flex ${
+              showStateBar
+                ? "border-white/20 bg-white/12 text-white"
+                : "border-white/[0.07] bg-zinc-950/35 text-zinc-400 hover:border-white/18 hover:text-white"
+            }`}
           >
-            <Sparkles className="h-3.5 w-3.5" />
+            <Sparkles className="h-3 w-3 opacity-80" />
             <span>{activeStateInfo.label}</span>
           </button>
         </div>
 
-        <nav className="pointer-events-auto flex items-center gap-2">
+        <nav className="pointer-events-auto flex items-center gap-1.5">
           <button
             type="button"
             onClick={() => {
@@ -480,16 +548,16 @@ export function JarvisShell() {
             }}
             aria-label={voiceEnabled ? "Mute voice output" : "Unmute voice output"}
             title={voiceEnabled ? "Voice output on" : "Voice output muted"}
-            className={`flex h-9 w-9 items-center justify-center rounded-full border backdrop-blur-md transition-colors ${
+            className={`flex h-9 w-9 items-center justify-center rounded-full border shadow-[inset_0_1px_0_rgba(255,255,255,0.07)] backdrop-blur-xl transition-all ${
               voiceEnabled
-                ? "border-white/12 bg-white/[0.05] text-white hover:bg-white/10"
-                : "border-white/8 bg-white/[0.02] text-zinc-500 hover:text-zinc-300"
+                ? "border-white/[0.09] bg-zinc-950/40 text-zinc-200 hover:border-white/20 hover:bg-white/10 hover:text-white"
+                : "border-white/[0.06] bg-zinc-950/30 text-zinc-600 hover:text-zinc-300"
             }`}
           >
             {voiceEnabled ? (
-              <Volume2 className="h-4 w-4" />
+              <Volume2 className="h-3.5 w-3.5" />
             ) : (
-              <VolumeX className="h-4 w-4" />
+              <VolumeX className="h-3.5 w-3.5" />
             )}
           </button>
 
@@ -498,16 +566,16 @@ export function JarvisShell() {
             onClick={() =>
               setDrawerOpen((d) => (d === "transcript" ? null : "transcript"))
             }
-            className={`flex h-9 items-center gap-2 rounded-full border px-3.5 text-xs backdrop-blur-md transition-colors ${
+            className={`flex h-9 items-center gap-2 rounded-full border px-3.5 text-[11px] tracking-wide shadow-[inset_0_1px_0_rgba(255,255,255,0.07)] backdrop-blur-xl transition-all ${
               drawerOpen === "transcript"
-                ? "border-white/25 bg-white/15 text-white"
-                : "border-white/10 bg-white/[0.04] text-zinc-300 hover:border-white/20 hover:text-white"
+                ? "border-white/25 bg-white/14 text-white"
+                : "border-white/[0.09] bg-zinc-950/40 text-zinc-300 hover:border-white/20 hover:bg-white/10 hover:text-white"
             }`}
           >
-            <MessageSquareText className="h-3.5 w-3.5" />
+            <MessageSquareText className="h-3.5 w-3.5 opacity-85" />
             <span className="hidden sm:inline">Transcript</span>
             {messages.length > 0 && (
-              <span className="rounded-full bg-white/15 px-1.5 py-0.5 font-mono text-[10px] text-white">
+              <span className="rounded-full bg-white/15 px-1.5 py-0.5 font-mono text-[9px] text-white">
                 {messages.length}
               </span>
             )}
@@ -518,49 +586,20 @@ export function JarvisShell() {
             onClick={() =>
               setDrawerOpen((d) => (d === "modules" ? null : "modules"))
             }
-            className={`flex h-9 items-center gap-2 rounded-full border px-3.5 text-xs backdrop-blur-md transition-colors ${
+            className={`flex h-9 items-center gap-2 rounded-full border px-3.5 text-[11px] tracking-wide shadow-[inset_0_1px_0_rgba(255,255,255,0.07)] backdrop-blur-xl transition-all ${
               drawerOpen === "modules"
-                ? "border-white/25 bg-white/15 text-white"
-                : "border-white/10 bg-white/[0.04] text-zinc-300 hover:border-white/20 hover:text-white"
+                ? "border-white/25 bg-white/14 text-white"
+                : "border-white/[0.09] bg-zinc-950/40 text-zinc-300 hover:border-white/20 hover:bg-white/10 hover:text-white"
             }`}
           >
-            <Blocks className="h-3.5 w-3.5" />
+            <Blocks className="h-3.5 w-3.5 opacity-85" />
             <span className="hidden sm:inline">Modules</span>
           </button>
         </nav>
       </header>
 
-      {/* Center Spacer + Live Caption */}
-      <div className="pointer-events-none relative z-10 flex flex-1 flex-col items-center justify-end px-5 pb-6 text-center">
-        {(interimText || (liveStatus && drawerOpen !== "transcript")) && (
-          <div
-            className={`pointer-events-auto mb-3 max-w-xl rounded-2xl border border-white/10 bg-black/45 px-4 py-2.5 backdrop-blur-md transition-all ${
-              drawerOpen === "modules" ? "lg:mr-80" : ""
-            }`}
-          >
-            {interimText ? (
-              <p className="text-sm text-white/95">&ldquo;{interimText}&rdquo;</p>
-            ) : (
-              <p className="line-clamp-3 text-sm leading-relaxed text-zinc-200/95">
-                {liveStatus}
-              </p>
-            )}
-            {!interimText && latestSources.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setDrawerOpen("transcript")}
-                className="mt-1.5 inline-flex items-center gap-1.5 text-[11px] text-zinc-400 transition-colors hover:text-white"
-              >
-                <Globe className="h-3 w-3" />
-                <span>
-                  {latestSources.length} web source
-                  {latestSources.length > 1 ? "s" : ""} attached
-                </span>
-              </button>
-            )}
-          </div>
-        )}
-      </div>
+      {/* Pure uninterrupted center stage for the particle mascot */}
+      <div className="pointer-events-none flex-1" />
 
       {/* Bottom Floating Command Dock */}
       <footer className="pointer-events-none relative z-20 flex flex-col items-center gap-3 px-4 pb-6 sm:pb-8">
@@ -569,7 +608,7 @@ export function JarvisShell() {
           <div
             role="radiogroup"
             aria-label="Agent state"
-            className="pointer-events-auto flex max-w-full flex-wrap justify-center gap-1 rounded-2xl border border-white/10 bg-white/[0.05] p-1.5 backdrop-blur-md"
+            className="pointer-events-auto flex max-w-full flex-wrap justify-center gap-1 rounded-2xl border border-white/[0.09] bg-zinc-950/55 p-1.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.08),0_16px_40px_rgba(0,0,0,0.65)] backdrop-blur-2xl"
           >
             {PARTICLE_AGENT_STATES.map((item) => (
               <button
@@ -580,10 +619,10 @@ export function JarvisShell() {
                 aria-checked={state === item.id}
                 title={item.note}
                 onClick={() => setState(item.id)}
-                className={`rounded-xl px-3 py-1.5 text-xs transition-colors ${
+                className={`rounded-xl px-3 py-1.5 text-[11px] transition-all ${
                   state === item.id
-                    ? "bg-white/15 text-white shadow-[inset_0_1px_0_rgb(255_255_255/0.2)]"
-                    : "text-white/55 hover:text-white"
+                    ? "bg-white/15 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.2)]"
+                    : "text-white/50 hover:text-white"
                 }`}
               >
                 {item.label}
@@ -592,15 +631,15 @@ export function JarvisShell() {
           </div>
         )}
 
-        {/* Quick suggestions when conversation is fresh */}
-        {messages.length === 0 && !showStateBar && (
+        {/* Quick suggestions — visible only when idle and conversation is empty */}
+        {messages.length === 0 && !showStateBar && !isListening && !isSpeaking && !isBusy && (
           <div className="pointer-events-auto flex max-w-2xl flex-wrap justify-center gap-1.5">
             {QUICK_PROMPTS.map((prompt) => (
               <button
                 key={prompt}
                 type="button"
                 onClick={() => void handleSubmit(prompt)}
-                className="rounded-full border border-white/10 bg-white/[0.03] px-3 py-1 text-[11px] text-zinc-400 backdrop-blur-md transition-colors hover:border-white/25 hover:bg-white/[0.08] hover:text-white"
+                className="rounded-full border border-white/[0.08] bg-zinc-950/35 px-3 py-1 text-[11px] text-zinc-400 backdrop-blur-xl transition-all hover:border-white/22 hover:bg-white/[0.08] hover:text-white"
               >
                 {prompt}
               </button>
@@ -614,15 +653,22 @@ export function JarvisShell() {
             e.preventDefault();
             void handleSubmit(input);
           }}
-          className="pointer-events-auto flex w-full max-w-2xl items-center gap-2 rounded-full border border-white/12 bg-white/[0.055] p-1.5 shadow-[0_12px_40px_rgba(0,0,0,0.65)] backdrop-blur-xl"
+          className="pointer-events-auto flex w-full max-w-xl items-center gap-2 rounded-full border border-white/[0.11] bg-zinc-950/50 p-1.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.1),0_20px_50px_rgba(0,0,0,0.72)] backdrop-blur-2xl transition-colors focus-within:border-white/22"
         >
-          {/* Voice / Mic trigger */}
+          {/* Voice / Mic trigger with live audioLevel halo */}
           <div className="relative flex shrink-0 items-center justify-center">
             {isListening && (
-              <span
-                aria-hidden="true"
-                className="animate-jarvis-ring pointer-events-none absolute inset-0 rounded-full border border-white/70"
-              />
+              <>
+                <span
+                  aria-hidden="true"
+                  className="animate-jarvis-ring pointer-events-none absolute inset-0 rounded-full border border-white/60"
+                />
+                <span
+                  ref={micHaloRef}
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 rounded-full bg-white opacity-20 transition-transform duration-75 will-change-transform"
+                />
+              </>
             )}
             <button
               type="button"
@@ -633,10 +679,10 @@ export function JarvisShell() {
                   ? "Click or press Space to talk"
                   : "Voice recognition unavailable in this browser"
               }
-              className={`relative flex h-10 w-10 items-center justify-center rounded-full transition-all ${
+              className={`relative flex h-10 w-10 items-center justify-center rounded-full transition-all duration-200 ${
                 isListening
-                  ? "bg-white text-black shadow-[0_0_24px_rgba(255,255,255,0.55)]"
-                  : "bg-white/10 text-white hover:bg-white/20"
+                  ? "bg-white text-black shadow-[0_0_28px_rgba(255,255,255,0.55)]"
+                  : "bg-white/[0.08] text-white/90 hover:bg-white/[0.16] hover:text-white"
               }`}
             >
               {isListening ? (
@@ -653,10 +699,9 @@ export function JarvisShell() {
             value={input}
             onChange={(e) => setInput(e.target.value)}
             placeholder={
-              isListening
-                ? "Listening..."
-                : "Ask JARVIS, search the web, or press Space to speak"
+              isListening ? "Listening…" : "Ask JARVIS…"
             }
+            aria-label="Message JARVIS"
             className="min-w-0 flex-1 bg-transparent px-2 text-sm text-white placeholder-zinc-500 outline-none"
           />
 
@@ -667,12 +712,12 @@ export function JarvisShell() {
                 stopSpeakRef.current?.();
                 stopSpeaking();
                 setIsSpeaking(false);
-                setAudioLevel(0);
+                updateAudioLevel(0);
                 setState("idle");
               }}
               aria-label="Stop speaking"
-              title="Stop speaking"
-              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white/15 text-white transition-colors hover:bg-white/25"
+              title="Stop speaking (Esc)"
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white/15 text-white transition-all hover:bg-white/25"
             >
               <Square className="h-3.5 w-3.5 fill-current" />
             </button>
@@ -681,16 +726,12 @@ export function JarvisShell() {
               type="submit"
               disabled={!input.trim() || isBusy}
               aria-label="Send message"
-              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white text-black transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-30"
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white text-black transition-all hover:scale-[1.03] hover:opacity-95 active:scale-95 disabled:cursor-not-allowed disabled:opacity-25 disabled:hover:scale-100"
             >
               <ArrowUp className="h-4 w-4" />
             </button>
           )}
         </form>
-
-        <p className="font-mono text-[10px] tracking-wider text-zinc-600">
-          SPACE TO TALK · ESC TO STOP · ENGINE: {providerBadge.toUpperCase()}
-        </p>
       </footer>
 
       {/* Slide-over Drawer: Transcript / Search Sources OR Extensible Modules */}
@@ -878,6 +919,12 @@ export function JarvisShell() {
                     ))}
                   </div>
                 </section>
+
+                <div className="border-t border-white/[0.07] pt-3">
+                  <p className="font-mono text-[10px] uppercase tracking-[0.16em] text-zinc-600">
+                    Engine: {providerBadge} · Space to talk · Esc to stop
+                  </p>
+                </div>
               </div>
             )}
           </div>
